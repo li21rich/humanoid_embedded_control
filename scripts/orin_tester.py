@@ -248,7 +248,7 @@ def main():
         go_rest(node)
     except KeyboardInterrupt:
         print()
-        print(node.hold())
+        go_rest(node)   # like q: every run ends at rest (a second Ctrl-C stops the rest move)
     time.sleep(0.1)
     executor.shutdown()
     spin.join(1.0)

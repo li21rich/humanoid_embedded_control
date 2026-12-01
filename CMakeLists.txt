@@ -106,6 +106,7 @@ install(
     scripts/bringup_check.py
     scripts/check_urdf.py
     scripts/orin_tester.py
+    scripts/drive_telemetry.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

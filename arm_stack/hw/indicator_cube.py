@@ -146,13 +146,14 @@ class SimIndicatorCube(IndicatorCube):
 
 def hold_while(client, q_hold, fn: Callable):
     """Run fn() (an input() prompt, a serial read) while a thread keeps sending
-    the Mode P hold, so the 50 ms watchdog stays fed."""
+    the hold, so the 50 ms watchdog stays fed. q_hold: joint angles (Mode P) or
+    the Command to repeat (a Mode T hold from mocap_repeat.hold_command)."""
     done = threading.Event()
-    q_hold = np.asarray(q_hold, float)
+    cmd = q_hold if isinstance(q_hold, Command) else Command(mode='P', q=np.asarray(q_hold, float))
 
     def feed():
         while not done.is_set():
-            client.send(Command(mode='P', q=q_hold))
+            client.send(cmd)
             time.sleep(0.01)
     t = threading.Thread(target=feed, daemon=True)
     t.start()
@@ -164,9 +165,14 @@ def hold_while(client, q_hold, fn: Callable):
 
 
 def parse_readings_mm(text: str) -> np.ndarray:
+    """Three readings (mm), or one: a single indicator on the first axis (the other
+    two read 0, so RP is then that axis's component only)."""
     vals = [float(v) for v in text.replace(',', ' ').split()]
+    if len(vals) == 1:
+        vals += [0.0, 0.0]
     if len(vals) != 3:
-        raise ValueError('want three readings, got %d' % len(vals))
+        raise ValueError('want three readings (or one, for a single indicator on the first axis), got %d'
+                         % len(vals))
     return np.array(vals) * 1e-3
 
 
@@ -216,8 +222,8 @@ class OperatorIndicatorCube(IndicatorCube):
         self.pose = k
         self.cycle = 0
         hold_while(ctx.client, q, lambda: self.ask(
-            'ISO pose %d: set the indicator stand so the three plungers touch the cube faces at mid travel '
-            '(axes %s in base_link), zero all three, then press Enter '
+            'Pose %d: set the indicator so its plunger touches a flat face at mid travel (one to three '
+            'indicators; axes %s in base_link), zero it (or all of them), then press Enter '
             % (k + 1, np.round(self.cfg.axes, 3).tolist())))
 
     def read(self, client, q_hold) -> np.ndarray:
@@ -227,7 +233,8 @@ class OperatorIndicatorCube(IndicatorCube):
 
         def typed():
             while True:
-                text = self.ask('pose %d cycle %d: readings x y z (mm) ' % (self.pose + 1, self.cycle))
+                text = self.ask('pose %d cycle %d: readings x y z (mm; one number for a single indicator) '
+                                % (self.pose + 1, self.cycle))
                 try:
                     return parse_readings_mm(text)
                 except ValueError as e:

@@ -54,7 +54,7 @@ MAX_FRICTION_GAIN = 0.95      # never compensate all of it
 # latched CST damping; on arm01 that damping limit-cycled between the torque clamps at
 # kd 6 and again at kd 3 (2026-11-24), so the over-speed response is now the drive's own
 # position loop.
-VEL_LIMIT_FRACTION = 1.25    # 2.5 rad/s on arm01 (2 rad/s max_vel); lower values tripped on hand-guiding (2026-11-24)
+VEL_LIMIT_FRACTION = 2.0     # 4 rad/s on arm01 (2 rad/s max_vel); 1.25 tripped hand-guiding J3 at 2.55 rad/s (2026-11-26), lower values earlier (2026-11-24)
 # the CSP->CST switch slips a joint ~0.5 deg in its first ~70 ms (arm01, 2026-11-23):
 # for this long after start only 2x the velocity limit trips
 OVERSPEED_GRACE_S = 0.1
@@ -93,10 +93,20 @@ def coulomb_ramp(qd, deadband=DEADBAND, ramp=RAMP) -> np.ndarray:
 
 def parse_payload(text: Optional[str]):
     """'KG@x,y,z' (m, tool0 frame) -> (kg, x, y, z); 'KG' -> at the tool0 origin;
-    None -> None (no change); '0' -> (0, 0, 0, 0) (clear)."""
+    NAME -> a load saved by `arm payload --name NAME`; None -> None (no change);
+    '0' -> (0, 0, 0, 0) (clear)."""
     if text is None:
         return None
     text = str(text).strip()
+    try:
+        float(text.split('@', 1)[0])
+    except ValueError:
+        from ..calib.payload import load_saved
+        saved = load_saved(text)
+        if saved is None:
+            raise ValueError('--payload %r: not KG@x,y,z and no saved payload of that name '
+                             '(arm payload --name %s measures one)' % (text, text))
+        return saved
     if '@' in text:
         kg, xyz = text.split('@', 1)
         p = [float(v) for v in xyz.replace(' ', '').split(',')]

@@ -29,7 +29,7 @@ Note: In the commands below, `~/Code` is used as a placeholder for the parent di
 
 ```bash
 # Source the ROS 2 environment and build from the workspace root (e.g., ~/Code/wisco_ws):
-source /opt/ros/jazzy/setup.bash
+cd ~/Code/wisco_ws && source /opt/ros/jazzy/setup.bash
 
 colcon build --symlink-install && source ~/Code/wisco_ws/install/setup.bash
 # ^ Build after any changes you make
@@ -474,6 +474,8 @@ The table is checked before anything starts: unknown joints or models, duplicate
 
 **Switching CSV ↔ CST** is `control_mode` in the table or `control_mode:=effort` at launch. The drive mode (SDO and 0x6060), the commanded PDO channel, the exported command interface and the controller all follow. Commands go to `/velocity_controller/commands` (rad/s) or `/effort_controller/commands` (Nm) as `std_msgs/Float64MultiArray`, one value per joint in table order.
 
+**MIT mode (`control_mode:=mit`, CiA402 mode 5, MyActuator "PVT/MIT").** The drive computes τ = kp·(p − p_fb) + kd·(v − v_fb) + τ_ff itself. The generator assigns RxPDO 0x1601 (control word, 0x607A, 0x60FF, 0x6071, PVT_KP 0x2000, PVT_KD 0x2001, 0x6060) instead of 0x1600. 0x1601 has no 0x6072, so the torque cap is written once by SDO. Commands go to `/mit_controller/commands` with 5 values per joint, in joint order: `[p rad, v rad/s, τ_ff Nm, kp, kd]`. The SafeCommandController clamps p to the soft limits, v to max velocity, τ_ff like effort mode, and kp/kd to `[0, mit_max_kp]` / `[0, mit_max_kd]` (top-level keys in the joint table, default 20 / 2). On timeout, NaN or deactivate, it holds kp = 0 and kd = the joint's damping. Gains are sent as-is ×1000. Legacy-firmware joints are rejected: they have no 0x1601. kp/kd turned out to be output-side Nm/rad and Nm·s/rad (arm01 J5, 2026-11-27). For the arm, `mit:=true` with `control_mode: arm` runs the ArmController's Mode T in mode 5 instead of CST. The arm joints get 0x1601 + 0x1603, the gripper keeps 0x1600, there is no per-cycle 0x6072, and stop searches are refused (see `modes.md`).
+
 ---
 
 ## Command controller
@@ -508,6 +510,36 @@ Only the selected mode's command interface is exported, so nothing can command t
 - DC sync is on (`dc_assign_activate: 0x0300` in the model table). Check that value against the drive's ESI on the bench; `0` turns DC off.
 
 ---
+
+## Design rule: one control stack
+
+The final robot runs every joint in one mode, MIT (CiA402 mode 5), with one control law:
+
+```
+tau = kp (q* - q) + kd (qd* - qd) + gravity(q, payload) + friction(qd, load) + tau_ff
+```
+
+Float (hand guiding), impedance, IK and joint gotos, holds and rest are not separate modes.
+They are this law with different targets and gains: float is kp = 0, a stiff move is a
+high kp. So:
+
+- **No per-feature models or knobs.** There is one gravity/payload model, one friction
+  model and one set of per-joint kp/kd limits, shared by everything. A setting tuned for
+  one feature (`float_friction_gain`, `coulomb_ff_nm`, the CSP backstop) either becomes
+  part of the shared law or stays a bring-up tool. It isn't a feature of the robot.
+- **CSP (mode 8) is a bring-up and calibration path.** Its drive gains (0x2004-0x2008)
+  tune the drive's own position and speed loops. In MIT the stiffness is our kp/kd, so
+  those gains shouldn't carry over to the final robot (check on one joint before relying
+  on it). Don't fix a tracking problem with CSP drive gains.
+- **Test features together, under load, in MIT.** A demo of one feature in its own mode
+  doesn't show that it works in the stack.
+
+Known gaps (2026-11-30, 10 lb on the rod):
+
+- The MIT torque cap is a fixed SDO 0x6072 (J6/J7 3.0 Nm). J7 needed 7.9 Nm in CSP.
+- The friction model was fitted unloaded (J7 0.36 Nm). Under 4.5 kg, J7's friction is
+  about 1.5 Nm, so the model needs a term that grows with the load.
+- `float_friction_gain` is used only by `arm float`.
 
 ## Arm stack (arm01, the 7-DOF test arm)
 
@@ -565,6 +597,24 @@ arm gravity-check [--payload KG@x,y,z] [--write-config]
 
 `--payload KG@x,y,z` is a point mass in the tool0 frame. It rides on the command as an optional trailing `[kg, x, y, z]` block (`ArmController` keeps it, adds it to the inertia of tool0's parent link, and uses it in Mode P, Mode T and the watchdog fallback; kg 0 clears it, commands without the block leave it; parameter `payload_frame`, default tool0). Float and gravity-check always send one (none without `--payload`), so it is never left from an earlier session.
 
+### Impedance (compliant hold / move)
+
+```bash
+arm impedance                               # spring-damper about the current pose; Ctrl-C: Mode P hold
+arm impedance 90 10 0 30 0 0 0 --speed 0.25 # min-jerk to the goal (deg) in Mode T, then hold it compliantly
+arm impedance --kp-scale 0.5 --kd-scale 1 --spring-fraction 0.3 --payload 0.8@0,0,0.05
+arm impedance --sim                         # sim: 5 N sideways on tool0 for 1.5 s, then let go
+```
+
+`arm impedance` (`arm_stack/control/impedance.py`) adds no controller of its own. It streams setpoints into the RT loop's existing Mode T law, `tau = Kp(q_d - q) + Kd(qd_d - qd) + g(q) + tau_ff`, which ArmController runs every bus cycle with the soft-limit springs, keep-outs and torque clamp. The setpoints:
+
+- **Gains:** kp and kd are `--kp-scale` / `--kd-scale` times the joint config `gains`. The default 1x held arm01 steady in CST. The caps are 2.5x for kp and 1.5x for kd, float's lock gains and the stiffest Mode T run on arm01 so far; more damping than that limit-cycled.
+- **Spring cap:** the anchor is saturated to within `--spring-fraction` (default 1.0) x clamp / kp of the measured angle. The spring torque is capped there, so a hard push makes the joint yield instead of loading the drive to its clamp, and a big push released does not snap back at full torque. The wrist springs cap at 2.5 Nm, so a firm push on the tool still moves it.
+- **Friction:** Coulomb help acts only along the anchor's velocity (float's deadband and ramp), so it is zero while holding and cannot start a drift.
+- **Safety:** float's over-speed and oscillation trips apply, and every exit glides to a Mode P hold. On hardware the stage needs a validated gravity fit and ends at rest unless you pass `--no-rest`.
+
+The Orin path is the same law with the config gains: `~/joint_torque` with `position` set. Joint space only, with no Cartesian (J^T F) impedance. In sim (no injected errors), the static deflection under a push matches Kp⁻¹JᵀF to within 0.01° and returns to within 0.01° on release. Untested on the arm.
+
 `arm gravity-check` (`arm_stack/calib/gravity_check.py`), complementing validate's hold test:
 1. at N poses (6, `--quick` 3) the arm floats with no friction help or damping for 3 s; per joint, the drift's acceleration through the mass matrix (with armature) plus the friction model gives the gravity residual; > 5% of peak gravity is flagged. Joints that do not move are reported as below the breakaway.
 2. per joint, others locked: a torque kick each way, then float at gain g; bisection for the largest g that still stops within 2 s (above the breakaway the joint creeps), and 0.9 x that is the recommended `float_friction_gain`, written to the joint config by `--write-config`.
@@ -616,7 +666,7 @@ Layout:
 
 Tests: `test/test_arm_law.cpp` (gtest) and `test/arm_stack/` (pytest, same law cases in Python, optimizers, ISO 9283, recorder; `test_nomocap.py` runs the plate fit and the cube repeatability in sim; `test_float.py`: float and gravity-check in sim, about 1 min). The sim's operator hooks are `SimArm.apply_external_force` / `apply_external_torque`; its Coulomb + stiction is a velocity-level impulse (sticks below the breakaway, no tanh chatter creeping light joints). The Phase 0 gate (every procedure recovers its injected errors in sim) is `ARM_PHASE0_GATE=1 python3 -m pytest test/arm_stack/test_phase0_gate.py`.
 
-Mock EtherCAT (`test/mock/`): `RmdxMockSlave` is an RMD-X drive as a CiA402 slave (0x6040/0x6041 state machine, CSP/CST, 0x6072, a one-joint model, injectable faults, lost frames), `Cia402DriveMaster` transcribes the upstream `EcCiA402Drive` per-cycle logic (the package is not in the workspace, so it is not linked), and `MockEthercatSystem` is a ros2_control `SystemInterface` over both. `test_mock_slave` tests the drive and master logic; `test_arm_controller_mock` runs the real `ArmController` and `SafeCommandController` against it (enable, fault and reset, CSP/CST switching, the 50 ms watchdog, torque clamps, rejections, the payload block in gravity and in the watchdog fallback). The mock's guesses about the RMD-X are the `RmdxParams` fields marked "guess". `ArmController`'s `drive_feedback` (default off) needs `status_word` (0x6041) and `mode_of_operation` (0x6061) state interfaces on each drive joint, which the ros2_control block does not export yet.
+Mock EtherCAT (`test/mock/`): `RmdxMockSlave` is an RMD-X drive as a CiA402 slave (0x6040/0x6041 state machine, CSP/CST, 0x6072, a one-joint model, injectable faults, lost frames), `Cia402DriveMaster` transcribes the upstream `EcCiA402Drive` per-cycle logic (the package is not in the workspace, so it is not linked), and `MockEthercatSystem` is a ros2_control `SystemInterface` over both. `test_mock_slave` tests the drive and master logic; `test_arm_controller_mock` runs the real `ArmController` and `SafeCommandController` against it (enable, fault and reset, CSP/CST switching, the 50 ms watchdog, torque clamps, rejections, the payload block in gravity and in the watchdog fallback). The mock's guesses about the RMD-X are the `RmdxParams` fields marked "guess". `ArmController`'s `drive_feedback` reads the `status_word` (0x6041) and `mode_of_operation` (0x6061) state interfaces, which the PDO template maps and the drive macro declares. The launch turns it on for real hardware and off for `use_mock_hardware` (`mock_components` has neither interface).
 
 Assumptions that need the bench (also in the URDF ledger):
 
@@ -627,15 +677,22 @@ Assumptions that need the bench (also in the URDF ledger):
 - The ArmController writes each command's torque clamp to 0x6072 (`max_torque` command interface, `write_max_torque: true` in arm mode), so the drive's own CSP loop is capped too, which matters when `arm limits` pushes into a hard stop. 0x6072 is in the default RxPDO 0x1600 (MyActuator ESI). **0x6072 = 0 is the drive's stall-current limit, not zero torque**, so the controller never writes less than 1% of the joint's `max_torque`.
 - Drive facts from MyActuator's "EtherCAT control protocol V2.0" and ESI `MT-Device_260424.xml` (firmware 26042402):
   - 0x6071 / 0x6077 / 0x6072 are per mille of the **rated current** (0x6075, mA, read it over SDO), so `effort_nm_per_permille` = Kt x I_rated / 1000 in `config/actuator_models.yaml`. 0x6076 (rated torque) is not implemented.
+  - Drive telemetry: on firmware 26042402+ the generator assigns the vendor TxPDO 0x1A02 instead of 0x1A00. It is 0x1A00 plus 0x2009 motor temperature, 0x200C drive temperature and 0x200A supply voltage, at its default contents, so only 0x1C13 changes. They appear as the `motor_temperature`, `drive_temperature` and `voltage` state interfaces (raw units) on `/dynamic_joint_states`; `scripts/drive_telemetry.py` prints them. `drive_telemetry: false` on a joint row keeps 0x1A00. Not yet run on hardware (2026-11-30).
   - 0x60B2 (torque offset) is not in the default 0x1600 = [6040, 607A, 60FF, 6071, 6072, 6060, 2FFD]. Arm mode assigns the optional RxPDO 0x1603 = [60B0, 60B1, 60B2] next to it, which needs firmware 26042402 or newer. Older firmware: Mode P has no gravity feedforward.
   - The CSP/CSV loop gains are 0x2002-0x2008 (REAL32, SDO only). The manuals give neither units nor defaults and the loop is cascaded (position P into velocity PI), not a Nm/rad PD: read them on the bench (`ethercat upload -p <pos> -t float 0x2002 0`) before `mocap-repeat` tunes Kp/Kd. Saving to flash is Controlword 0 -> 0x1000 -> 0 within 3 s with the motor disabled.
   - Vendor 0x00202008 and product 0 (one generic device for every model), DC AssignActivate 0x0300, minimum cycle 250 us. Read 0x6502 from the drive; the ESI default is odd.
 - The model table uses the V4 "-E" datasheets (X4-10, X4-36, X6-60). The V4.1 "-L" successors of the X4s have different torque and current: check the labels. The X4-10 ratio (12.5 in the table, 12.6 in the user manual, 1:13 on the label), the X4s' counts_per_rev (131072 assumed for the 18-bit output encoder) and the X4s' Kt (the datasheet Kt disagrees with rated torque / rated current) are marked "verify".
-- The RT clamps (`max_torque_nm`, `max_vel_rad_s`) stay at the bring-up limits (the datasheet ratings are in the comments; loading refuses a clamp above them); 0x6072 caps each drive at 1.2x the bring-up effort limit.
-- The PACE stage fits with a per-joint replay backend by default. The Isaac Lab backend (`arm_stack/pace/isaac_backend.py`, `fit(..., backend='isaac')`) replays the same logs or `arm export pace` npz files on the full arm, one env per candidate, but is untested against a real Isaac Lab install (only against a fake `isaaclab` in the tests): build the USD with `tools/isaac/import_urdf.py` and check it with `tools/isaac/check_model.py` first. The USD fixes the parallelogram's mimic joints and merges them into link5, as Pinocchio does, so only `wrist_pitch` is driven. Each chirp stops below its joint's servo resonance (about 5 Hz on the shoulders) because the per-joint replay cannot follow the coupled arm above it, and PACE uses the drives' CSP gains from `drive_gains` in the joint config (read them over SDO) rather than fitting them. With the gains known the replay also simulates the held joints under their CSP loops (coupled replay), and it applies the calibrated `joint_stiffness_nm_per_rad`: the encoder reads the motor side, link angle + tau / k. That is why `arm all` runs plate / mocap-calib before PACE. A joint with no stiffness is replayed rigid (flagged), and its armature and viscous then soak up the compliance. The replay also clips each drive's total torque at `max_torque_nm` (0x6072), which a shoulder chirp near its servo resonance reaches. Joints whose chirp stays well below the bus rate get the stage 7 latency as their delay instead of fitting it, because delay and armature trade off there.
+- Two sets of limits per joint (`config/arms/arm01.yaml`). The RT controller's clamps `rt_max_torque_nm` / `rt_max_vel_rad_s` are the datasheet ratings (2026-11-24: shoulders 20 Nm / 16 rad/s, J3 and J5 10.5 Nm / 8.7 rad/s, elbow 15 Nm / 8.7 rad/s, wrist 4 Nm / 24.9 rad/s). The procedure limits `max_torque_nm` / `max_vel_rad_s` keep the bring-up values that every stage and operator mode scales from. The arm_stack clients send `max_torque_nm` as the clamp of any command without one, so the stages behave as before. The Orin streams, `~/goto` (`arm goto`, `arm wave`), the watchdog fallback and `arm impedance` get the ratings. The RT velocity clamp is also the CSP rate limit, so a streamed target that jumps now moves the joint at up to its rated speed. The 0x6072 startup default stays at 1.2x the procedure limit until the controller writes its clamp each cycle.
+- **Point-to-point moves** (Mode P, controller-planned path at `--speed`, default 0.25 rad/s, then holds): `arm goto J1..J7` (deg), `arm goto-xyz X Y Z` (m, tool0 position only, wrist kept where it is if possible), `arm goto-pose X Y Z ROLL PITCH YAW` (m, deg; tool0 position and orientation, fixed-axis RPY in base_link as in URDF, R = Rz(yaw) Ry(pitch) Rx(roll)). `arm goto-pose` with no numbers prints the current tool pose. IK starts from the current pose (nearest solution, multistart fallback) and refuses goals off by more than 1 mm / 0.5 deg, past a soft limit or in a keep-out zone. The path is joint-interpolated, so the tool is not on a straight line between the ends. RPY is ambiguous near pitch = ±90 deg.
+- **CSP contact backstop** (`csp_torque_margin_nm` per joint, `csp_yield_rad`, `csp_recover_speed`). Mode T (impedance) is compliant by itself. Mode P is a stiff drive position loop, so in Mode P any command with no torque clamp (the Orin streams, `~/goto`, the startup and timeout hold) caps 0x6072 at the feedforward the joint needs (|gravity + friction + tau_ff|) plus the margin, never above the rating. A collision then pushes with at most the margin beyond holding the arm up.
+  - **Margins:** 0.5 x `rt_max_torque_nm` (10 Nm shoulders, 5.25 / 7.5 Nm J3-J5, 2 Nm wrist). Real moves on arm01 used at most 1-3 Nm beyond the feedforward (99th percentile 0.6-1.8 Nm). A calibrated sim arm used at most 3.3 Nm beyond it at 2.2 rad/s, so normal motion never reaches the cap.
+  - **Give way:** a joint at the cap (measured torque >= 0.8 x cap) and pushed more than `csp_yield_rad` (3 deg) off its target takes the target with it. With a bare cap, a joint shoved far stored that error, and on release the drive slammed it back (18-33 rad/s in sim). With the give-way, it walks back at `csp_recover_speed` (0.5 rad/s). Normal tracking lag is under 1 deg on arm01 and never at the cap, so it does not trigger.
+  - **Limits:** commands with an explicit clamp (every arm_stack procedure, stop searches) keep theirs. The backstop is off without a gravity model, since the feedforward must carry the arm, and it relies on a good gravity fit: a bad fit eats into the margin. 0x6072 is symmetric, so pushing *with* gravity, it allows up to 2 |g| + margin.
+  - **Status:** checked in sim, untested on the arm.
+- The PACE stage fits with a per-joint replay backend by default. The Isaac Lab backend is disabled (commented out in `arm_stack/pace/backend.py` and `calib/pace.py`, its test skipped; sim work moved to MuJoCo). Its code is still in `arm_stack/pace/isaac_backend.py` and `tools/isaac/`. Each chirp stops below its joint's servo resonance (about 5 Hz on the shoulders) because the per-joint replay cannot follow the coupled arm above it, and PACE uses the drives' CSP gains from `drive_gains` in the joint config (read them over SDO) rather than fitting them. With the gains known the replay also simulates the held joints under their CSP loops (coupled replay), and it applies the calibrated `joint_stiffness_nm_per_rad`: the encoder reads the motor side, link angle + tau / k. That is why `arm all` runs plate / mocap-calib before PACE. A joint with no stiffness is replayed rigid (flagged), and its armature and viscous then soak up the compliance. The replay also clips each drive's total torque at `max_torque_nm` (0x6072), which a shoulder chirp near its servo resonance reaches. Joints whose chirp stays well below the bus rate get the stage 7 latency as their delay instead of fitting it, because delay and armature trade off there.
 - `latency_ms` is the transport delay on the torque channel (0x6071 sent vs 0x6077 read, Mode T), not the spec's position cross-correlation, which includes the drive's servo lag (both are logged).
 - The gravity fit's pass threshold has a floor of one 0x6077 count, so low-gravity wrist joints are not failed on quantization.
-- The ROS client re-derives raw counts and per-mille from converted values, and reports the status word as enabled, until the drive manifest exposes 0x6064/0x6077/0x6041 as state interfaces.
+- The ROS client re-derives raw counts and per-mille from converted values, until the drive manifest exposes 0x6064/0x6077 as raw state interfaces. The status word is the drive's real 0x6041 (through `~/state`).
 
 ---
 
@@ -676,7 +733,7 @@ The `SafeCommandController` ros2_control plugin wraps this for the command inter
 
 ## Operation Mode Note
 
-The servo configurations (`config/rmd_*.yaml`) are currently set to Cyclic Synchronous Velocity (CSV, mode of operation 9) for development and testing. The final implementation should use Cyclic Synchronous Torque (CST, mode of operation 10).
+The servo configurations (`config/rmd_*.yaml`) are currently set to Cyclic Synchronous Velocity (CSV, mode of operation 9) for development and testing. The final robot uses MIT (mode 5) for every joint; see [Design rule: one control stack](#design-rule-one-control-stack). The CST steps below are the older single-motor bench plan.
 
 Before moving to CST in the final implementation, apply all of the following:
 

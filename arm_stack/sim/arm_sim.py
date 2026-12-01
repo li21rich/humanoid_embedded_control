@@ -27,7 +27,7 @@ import pinocchio as pin
 
 from ..config import ArmConfig
 from ..control.law import ControlLaw, WATCHDOG_S
-from ..hw.client import ArmClient, Command, JointState, Payload
+from ..hw.client import ArmClient, Command, JointState, Payload, with_procedure_clamp
 from ..model.robot import ArmModel
 from ..units import Units
 
@@ -176,10 +176,16 @@ class SimArm(ArmClient):
                 lower[i] = lo
             if hi is not None:
                 upper[i] = hi
-        self.law = ControlLaw(self.model, [j.max_torque_nm for j in self.arm.joints],
-                              [j.max_vel_rad_s for j in self.arm.joints], lower, upper,
+        # the RT clamps, as the ArmController gets them (procedure commands carry their own)
+        self.law = ControlLaw(self.model, [j.rt_max_torque_nm for j in self.arm.joints],
+                              [j.rt_max_vel_rad_s for j in self.arm.joints], lower, upper,
                               kd_fallback=[max(j.kd, 0.2) for j in self.arm.joints],
                               keep_out=self.arm.keep_out)
+        m = [j.csp_torque_margin_nm for j in self.arm.joints]
+        self.csp_margin = None if any(v is None for v in m) else np.array(m, float)
+        self.csp_yield_rad = 0.05          # ArmController defaults
+        self.csp_recover_speed = 0.5
+        self._recovering = np.zeros(self.n, bool)
 
     # ------------------------------------------------------------------ sensors
     def _encoder_counts(self) -> np.ndarray:
@@ -210,6 +216,7 @@ class SimArm(ArmClient):
 
     # ------------------------------------------------------------------ commands
     def send(self, cmd: Command) -> None:
+        cmd = with_procedure_clamp(cmd, self.arm)
         if cmd.mode != self.mode:
             self.events.append({'t': self.t, 'event': 'mode_switch', 'from': self.mode, 'to': cmd.mode})
         self.cmd = cmd
@@ -222,7 +229,7 @@ class SimArm(ArmClient):
         return self.state()
 
     def _cycle(self):
-        _, q_meas, qd_meas, _, _ = self._measured()
+        _, q_meas, qd_meas, _, tau_meas = self._measured()
         age = self.t - self.cmd_t if self.cmd is not None else 1e9
         out = self.law.compute(self.cmd, age, q_meas, qd_meas, self.mode)
         if out.fallback and not (self._last_out and self._last_out.fallback):
@@ -232,24 +239,45 @@ class SimArm(ArmClient):
                 self.events.append({'t': self.t, 'event': 'limit_hit'})
         # bumpless CSP, as in ArmController::update: the target moves at most
         # max_velocity per cycle and restarts from the actual position on entry
+        # CSP contact backstop (as ArmController): joints with no clamp in the command
+        cc = None if self.cmd is None or self.cmd.torque_clamp is None or out.fallback else \
+            np.broadcast_to(np.asarray(self.cmd.torque_clamp, float), (self.n,))
+        backstop = np.zeros(self.n, bool)
+        if self.csp_margin is not None and out.mode == 'P':
+            backstop = np.ones(self.n, bool) if cc is None else ~np.isfinite(cc)
         if out.mode == 'P':
             if self.mode != 'P' or self._q_target_prev is None:
                 self._q_target_prev = q_meas.copy()
-            step = self.law.max_vel * self.dt
-            self._q_target_prev = self._q_target_prev + np.clip(out.q_target - self._q_target_prev,
-                                                                -step, step)
-            out.q_target = self._q_target_prev.copy()
+            vlim = np.where(backstop & self._recovering, np.minimum(self.law.max_vel, self.csp_recover_speed),
+                            self.law.max_vel)
+            step = vlim * self.dt
+            goal = out.q_target
+            target = self._q_target_prev + np.clip(goal - self._q_target_prev, -step, step)
+            # give way: at the cap and pushed more than csp_yield_rad off the target,
+            # the target follows (lag alone in free motion is not a collision)
+            lo, hi = q_meas - self.csp_yield_rad, q_meas + self.csp_yield_rad
+            cap = np.minimum(self.law.max_torque, np.abs(out.tau) + (self.csp_margin if self.csp_margin is not None else 0.0))
+            at_cap = np.abs(tau_meas) >= 0.8 * cap
+            out_of = backstop & at_cap & ((target < lo) | (target > hi))
+            target = np.where(out_of, np.clip(target, lo, hi), target)
+            self._recovering = np.where(out_of, True, self._recovering & backstop & (target != goal))
+            self._q_target_prev = target
+            out.q_target = target.copy()
         else:
             self._q_target_prev = None
+            self._recovering[:] = False
         self.mode = out.mode
         self._last_out = out
         # drive-side values (sent over the bus, then delayed)
         target_counts = self.units.rad_to_counts(out.q_target)
         tau_permille = self.units.nm_to_permille(out.tau)
-        # 0x6072 follows the command's clamp; the fallback uses the configured max
-        clamp = self.law.max_torque
-        if self.cmd is not None and self.cmd.torque_clamp is not None and not out.fallback:
-            clamp = np.minimum(clamp, self.cmd.torque_clamp)
+        # 0x6072 follows the command's clamp; the fallback uses the configured max.
+        # Backstopped joints get |feedforward| + csp_torque_margin.
+        clamp = self.law.max_torque.copy()
+        if cc is not None:
+            clamp = np.where(np.isfinite(cc), np.minimum(clamp, np.abs(np.nan_to_num(cc))), clamp)
+        if np.any(backstop):
+            clamp = np.where(backstop, np.minimum(clamp, np.abs(out.tau) + self.csp_margin), clamp)
         self.queue.append((out.mode, target_counts, tau_permille, clamp))
         applied = self.queue.popleft()
         if applied is None:

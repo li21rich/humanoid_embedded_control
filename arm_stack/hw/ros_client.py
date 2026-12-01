@@ -7,6 +7,7 @@
       controller, kg <= 0 clears it); sent only when Command.payload is set
   /arm_controller/state    Float64MultiArray, every RT cycle:
       [t, mode, fallback, limit_hit, clamped, q[n], qd[n], tau[n], tau_out[n], q_target[n], status_word[n], mode_display[n]]
+      then what the cycle sent each drive: mit_kp[n], mit_kd[n], 0x607A[n], 0x6071[n]
 
 The RT loop owns timing and the 50 ms watchdog; this client only streams
 targets. Keep the layouts in sync with arm_controller.hpp.
@@ -31,7 +32,7 @@ import numpy as np
 
 from ..config import ArmConfig
 from ..units import Units
-from .client import ArmClient, Command, JointState
+from .client import ArmClient, Command, JointState, with_procedure_clamp
 
 HEADER = 3
 STATE_HEADER = 5
@@ -54,14 +55,17 @@ def encode_command(cmd: Command, n: int) -> list:
 
 def decode_state(data, n: int):
     d = np.asarray(data, float)
-    if len(d) not in (STATE_HEADER + 5 * n, STATE_HEADER + 7 * n):
-        raise ValueError('state has %d values, expected %d or %d'
-                         % (len(d), STATE_HEADER + 5 * n, STATE_HEADER + 7 * n))
+    sizes = (STATE_HEADER + 5 * n, STATE_HEADER + 7 * n, STATE_HEADER + 11 * n, STATE_HEADER + 13 * n)
+    if len(d) not in sizes:
+        raise ValueError('state has %d values, expected one of %s' % (len(d), sizes))
     b = lambda k: d[STATE_HEADER + k * n:STATE_HEADER + (k + 1) * n]  # noqa: E731
     return {'t': d[0], 'mode': 'T' if d[1] > 0.5 else 'P', 'fallback': d[2] > 0.5,
             'limit_hit': d[3] > 0.5, 'clamped': d[4] > 0.5, 'q': b(0), 'qd': b(1), 'tau': b(2),
             'tau_out': b(3), 'q_target': b(4),
-            'status': b(5) if len(d) == STATE_HEADER + 7 * n else np.full(n, np.nan)}
+            'status': b(5) if len(d) >= STATE_HEADER + 7 * n else np.full(n, np.nan),
+            # what the cycle sent: the 0x6072 cap and the 0x60B2 offset, Nm (NaN: not sent)
+            'cap_sent': b(11) if len(d) >= STATE_HEADER + 13 * n else np.full(n, np.nan),
+            'offset_sent': b(12) if len(d) >= STATE_HEADER + 13 * n else np.full(n, np.nan)}
 
 
 class RosArmClient(ArmClient):
@@ -78,6 +82,7 @@ class RosArmClient(ArmClient):
         self.names = arm.names
         self.n = arm.n
         self.dt = arm.dt
+        self.realtime = True    # motion.stream paces streamed samples by the wall clock
         self.cmd_dt = max(arm.dt, 0.002)      # Python streams at up to 500 Hz; the RT loop interpolates nothing
         self.units = Units(arm, calibration)
         self._msg_type = Float64MultiArray
@@ -135,17 +140,28 @@ class RosArmClient(ArmClient):
         try:
             if not service.wait_for_service(timeout_sec=3.0):
                 raise RuntimeError('controller parameters unavailable')
-            request = GetParameters.Request(names=['calibration_file'])
+            request = GetParameters.Request(names=['calibration_file', 'write_max_torque'])
             future = service.call_async(request)
             done = threading.Event()
             future.add_done_callback(lambda _: done.set())
             if not done.wait(3.0):
                 raise RuntimeError('controller parameters timed out')
             path = future.result().values[0].string_value
+            # False in a mit:=true session: 0x6072 is not in the MIT RxPDO, so the command's
+            # torque clamp does not cap the drive's CSP loop (a parameter missing from an
+            # older controller reads NOT_SET = 0: that controller always wrote the cap)
+            cap = future.result().values[1]
+            self.cyclic_torque_cap = cap.type == 0 or cap.bool_value
             live = load_yaml(path) if path else {}
             if (live.get('version') or 0) != (calibration.get('version') or 0) or (
                     live.get('version') and live != calibration):
-                raise RuntimeError('Calibration changed. Restart arm01.launch.py to load the latest file.')
+                lv, cv = live.get('version'), calibration.get('version')
+                if lv and cv and lv != cv:
+                    raise RuntimeError('The launch runs calibration v%s, this command loaded v%s. Add '
+                                       '--calib-version %s (or restart the launch with calib_version:=%s).'
+                                       % (lv, cv, lv, cv))
+                raise RuntimeError('Calibration v%s changed on disk since the launch loaded it. Restart '
+                                   'arm01.launch.py to load it.' % lv)
         finally:
             self.node.destroy_client(service)
 
@@ -181,6 +197,7 @@ class RosArmClient(ArmClient):
     def send(self, cmd: Command) -> None:
         if not np.all((self.state().status & 0x6f) == 0x27):
             raise RuntimeError('A drive is disabled or faulted; motion commands stopped.')
+        cmd = with_procedure_clamp(cmd, self.arm)
         msg = self._msg_type()
         msg.data = encode_command(cmd, self.n)
         self.pub.publish(msg)

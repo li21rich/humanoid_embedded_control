@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
+import time
+
 import numpy as np
 
 from ..hw.client import ArmClient, Command, JointState
@@ -52,7 +54,15 @@ def stream(client: ArmClient, qs, qds, mode='P', trace: Optional[Trace] = None, 
            friction_ff_gain=1.0,
            stop: Optional[Callable[[JointState], bool]] = None) -> JointState:
     s = client.state()
-    for q, qd in zip(qs, qds):
+    # On hardware the samples are paced by the wall clock: after a late wake-up the
+    # stream skips to the sample for now (the controller extrapolated along qd through
+    # the gap), so the path neither pauses nor falls behind. The last one is always sent.
+    realtime = bool(getattr(client, 'realtime', False))
+    n = min(len(qs), len(qds))
+    t0 = time.monotonic()
+    k = 0
+    while k < n:
+        q, qd = qs[k], qds[k]
         client.send(Command(mode=mode, q=q, qd=qd, kp=kp, kd=kd, tau_ff=tau_ff,
                             torque_clamp=torque_clamp, gravity_ff=gravity_ff,
                             ignore_soft_limits=ignore_soft_limits,
@@ -62,17 +72,35 @@ def stream(client: ArmClient, qs, qds, mode='P', trace: Optional[Trace] = None, 
             trace.add(s, q, qd)
         if stop is not None and stop(s):
             break
+        k += 1
+        if realtime and k < n:
+            k = min(max(k, int((time.monotonic() - t0) / client.cmd_dt)), n - 1)
     return s
 
 
 def move_to(client: ArmClient, q_goal, max_speed=0.5, min_time=0.5, settle=0.3, mode='P',
-            trace=None, **kw) -> JointState:
+            trace=None, q_start=None, **kw) -> JointState:
+    """Min-jerk from the measured angles, or from q_start: pass the previous move's goal
+    when chaining moves, so the target carries on from where it was instead of snapping
+    back to the measured angle (a loaded joint sits a degree or two short of its target,
+    and the snap unloads it for a cycle)."""
     s = client.state()
-    dist = np.max(np.abs(np.asarray(q_goal) - s.q))
+    q0 = s.q if q_start is None else np.asarray(q_start, float)
+    dist = np.max(np.abs(np.asarray(q_goal) - q0))
     duration = max(min_time, 1.875 * dist / max_speed)   # min-jerk peak speed = 1.875 * avg
-    qs, qds = min_jerk(s.q, q_goal, duration, client.cmd_dt)
+    qs, qds = min_jerk(q0, q_goal, duration, client.cmd_dt)
+    stop = kw.get('stop')
+    fired = []
+    if stop is not None:
+        def once(st):
+            if fired or stop(st):
+                fired.append(True)
+                return True
+            return False
+        kw['stop'] = once
     s = stream(client, qs, qds, mode=mode, trace=trace, **kw)
-    if settle > 0:
+    # a stop ends the move: no settle (it would send the goal, far from where the arm stopped)
+    if settle > 0 and not fired:
         n = int(settle / client.cmd_dt)
         s = stream(client, [qs[-1]] * n, [np.zeros_like(qs[-1])] * n, mode=mode, trace=trace, **kw)
     return s

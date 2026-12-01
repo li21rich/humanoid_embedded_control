@@ -24,6 +24,11 @@ CONTROL_MODES = {
     # control_mode: (CiA402 mode of operation at start-up, ros2_control command interface)
     'velocity': (9, 'velocity'),
     'effort': (10, 'effort'),
+    # MyActuator PVT / "MIT" mode (5): the drive computes
+    #   tau = kp*(p_des - p) + kd*(v_des - v) + tau_ff
+    # from 0x607A, 0x60FF, 0x6071 and the gains 0x2000 / 0x2001 (x1000), all in
+    # RxPDO 0x1601. Each joint exports position, velocity, effort, mit_kp, mit_kd.
+    'mit': (5, 'mit'),
     # The arm stack's Mode P / Mode T (spec: Hardware assumptions): starts in
     # CSP (8); the ArmController switches 0x6060 to CST (10) at runtime. Each
     # joint exports position (0x607A), effort (0x6071), torque_offset (0x60B2,
@@ -33,8 +38,23 @@ CONTROL_MODES = {
     # own CSP loop too).
     'arm': (8, 'arm'),
 }
+GRIPPER_CONTROLLER = 'gripper_controller'
+MIT_COMMAND_INTERFACES = ['position', 'velocity', 'effort', 'mit_kp', 'mit_kd', 'mode_of_operation']
+# Ceilings on the per-cycle gains the SafeCommandController lets through. The drive's
+# kp / kd are output-side Nm/rad and Nm s/rad (arm01 J5, 2026-11-27: measured torque /
+# (kp x error) = 1.1), the same units as the arm config gains.
+MIT_DEFAULT_MAX_KP = 20.0
+MIT_DEFAULT_MAX_KD = 2.0
+# reset_fault: the ethercat CiA402 plugin's fault-reset input (a 0 -> 1 edge sets the
+# 0x6040 fault-reset bit while the drive is in FAULT); the ArmController pulses it on
+# ~/reset_faults (fault_reset parameter)
 ARM_COMMAND_INTERFACES = ['position', 'effort', 'torque_offset', 'velocity_offset', 'mode_of_operation',
-                          'max_torque']
+                          'max_torque', 'reset_fault']
+# control_mode arm with mit (launch arg mit:=true): Mode T runs in the drive's MIT mode (5),
+# so the arm joints get RxPDO 0x1601 (+ 0x1603) instead of 0x1600. 0x1601 has no 0x6072:
+# the torque cap is fixed by SDO at max_torque_permille for the whole session.
+ARM_MIT_COMMAND_INTERFACES = ['position', 'effort', 'torque_offset', 'velocity_offset',
+                              'mode_of_operation', 'velocity', 'mit_kp', 'mit_kd', 'reset_fault']
 
 MOVABLE_JOINT_TYPES = ('revolute', 'continuous', 'prismatic')
 
@@ -67,6 +87,10 @@ def read_urdf_joints(urdf_xml):
     return joints
 
 
+# Extra per-joint state interfaces from TxPDO 0x1A02 (raw drive units)
+TELEMETRY_STATE_INTERFACES = ('voltage', 'motor_temperature', 'drive_temperature')
+
+
 class HardwareJoint:
     """One drive on the ring and the joint it moves."""
 
@@ -92,6 +116,11 @@ class HardwareJoint:
         if self.pdo_profile not in ('legacy', '26042402'):
             raise ConfigError('joint %r: pdo_profile must be legacy or 26042402' % self.name)
         self.supports_torque_offset = self.pdo_profile != 'legacy'
+        # TxPDO 0x1A02 (supply voltage, motor and drive temperature): firmware 26042402+
+        self.drive_telemetry = bool(row.get('drive_telemetry', self.pdo_profile != 'legacy'))
+        if self.drive_telemetry and self.pdo_profile == 'legacy':
+            raise ConfigError('joint %r: drive_telemetry needs TxPDO 0x1A02, which legacy '
+                              'firmware lacks' % self.name)
         self.direction = int(row.get('direction', 1))
         self.model = model
         self.zero_offset = calibration.get(self.name)
@@ -145,7 +174,7 @@ class HardwareConfig:
     """Validated joint table, ready to generate configs from."""
 
     def __init__(self, models_file, joints_file, urdf_xml, calibration_file=None,
-                 control_mode=None, template_file=None):
+                 control_mode=None, template_file=None, arm_mit=False):
         models = load_yaml(models_file)
         table = load_yaml(joints_file)
         calibration = load_yaml(calibration_file) if calibration_file else {}
@@ -167,12 +196,32 @@ class HardwareConfig:
                 'control_mode must be one of %s, got %r' % (sorted(CONTROL_MODES),
                                                             self.control_mode))
         self.mode_of_operation, self.command_interface = CONTROL_MODES[self.control_mode]
-        self.command_interfaces = (list(ARM_COMMAND_INTERFACES) if self.control_mode == 'arm'
-                                   else [self.command_interface])
+        self.arm_mit = bool(arm_mit)
+        if self.arm_mit and self.control_mode != 'arm':
+            raise ConfigError('mit:=true needs control_mode: arm (control_mode: mit is the '
+                              'bare per-joint MIT controller)')
+        if self.control_mode == 'arm':
+            self.command_interfaces = list(ARM_MIT_COMMAND_INTERFACES if self.arm_mit
+                                           else ARM_COMMAND_INTERFACES)
+        elif self.control_mode == 'mit':
+            self.command_interfaces = list(MIT_COMMAND_INTERFACES)
+        else:
+            self.command_interfaces = [self.command_interface]
+        self.mit_max_kp = float(table.get('mit_max_kp', MIT_DEFAULT_MAX_KP))
+        self.mit_max_kd = float(table.get('mit_max_kd', MIT_DEFAULT_MAX_KD))
 
         self.urdf_joints = read_urdf_joints(urdf_xml)
         rows = table.get('joints') or []
-        self.joints = self._build_joints(rows, zero_offsets)
+        # The gripper drive (arm config `gripper:`) shares the ring and the bus-position
+        # check, but not the arm: it is not an ArmController joint and arm_stack's
+        # 7-joint model never sees it. It gets its own position controller.
+        gripper_row = table.get('gripper')
+        if gripper_row and self.control_mode != 'arm':
+            raise ConfigError('a gripper needs control_mode: arm')
+        built = self._build_joints(rows + ([gripper_row] if gripper_row else []), zero_offsets)
+        gname = gripper_row['name'] if gripper_row else None
+        self.gripper = next((j for j in built if j.name == gname), None)
+        self.joints = [j for j in built if j.name != gname]
         # stage 3 (`arm limits`) writes soft limits into the calibration file;
         # they win over the URDF unless the joint table overrides them
         soft = calibration.get('soft_limits_rad') or {}
@@ -195,7 +244,7 @@ class HardwareConfig:
                     joint.position_limits = (float(lo), float(hi))
                 else:
                     joint.position_limits = (-math.inf, math.inf)
-        hw_names = {j.name for j in self.joints}
+        hw_names = {j.name for j in self.joints} | ({self.gripper.name} if self.gripper else set())
         self.mock_joints = [n for n in self.urdf_joints if n not in hw_names]
 
         unknown_cal = sorted(set(zero_offsets) - set(self.urdf_joints))
@@ -262,14 +311,18 @@ class HardwareConfig:
         return out
 
     # ------------------------------------------------------------------ outputs
-    def slave_config(self, joint):
-        """EtherCAT slave config dict for one drive."""
+    def slave_config(self, joint, gripper=False):
+        """EtherCAT slave config dict for one drive. gripper: CSP position only; 0x6072
+        stays at the joint's max_torque_permille (the grip force cap), no mode switching."""
         if self.template is None:
             raise ConfigError('no PDO template loaded')
         cfg = copy.deepcopy(self.template)
         cfg['vendor_id'] = int(self.defaults.get('vendor_id', 0))
         cfg['product_id'] = int(self.defaults.get('product_id', 0))
         cfg['auto_state_transitions'] = self.auto_state_transitions
+        # no auto_fault_reset on the gripper: tried 2026-11-26, the reset of its latched
+        # error 2 sent the drive back to INIT, which the bus-lost check reads as the whole
+        # bus going down and stopped the arm. A gripper fault needs a drive power cycle.
         dc = int(self.defaults.get('dc_assign_activate', 0))
         if dc and joint.pdo_profile != 'legacy':
             cfg['assign_activate'] = dc
@@ -279,6 +332,31 @@ class HardwareConfig:
         pos_factor, pos_offset = joint.position_state()
         cmd_pos_factor, cmd_pos_offset = joint.position_command()
         arm = self.control_mode == 'arm'
+        full = arm and not gripper     # the ArmController's full interface set
+        mit = self.control_mode == 'mit' or (self.arm_mit and full)
+        if self.arm_mit and full and not joint.supports_torque_offset:
+            raise ConfigError('joint %r: the arm MIT layout needs RxPDO 0x1603 (0x60B2) for '
+                              'the CSP feedforward and the mode handoff' % joint.name)
+        if mit:
+            if joint.pdo_profile == 'legacy':
+                raise ConfigError('joint %r: MIT mode needs RxPDO 0x1601, which legacy '
+                                  'firmware lacks' % joint.name)
+            # 0x1601 (the vendor's PVT mapping) replaces 0x1600. It has no 0x6072, so
+            # the torque cap goes in once by SDO. Remapping 0x6072 into 0x1601 is
+            # accepted over SDO but the drive ignores it (arm01 J5, 2026-11-27: CSP
+            # pushed 0.8 Nm through a 0.35 Nm cyclic cap), so the cap stays fixed.
+            cfg['rpdo'] = [{'index': 0x1601, 'channels': [
+                {'index': 0x6040, 'sub_index': 0, 'type': 'uint16', 'default': 0},
+                {'index': 0x607a, 'sub_index': 0, 'type': 'int32'},
+                {'index': 0x60ff, 'sub_index': 0, 'type': 'int32', 'default': 0},
+                {'index': 0x6071, 'sub_index': 0, 'type': 'int16', 'default': 0},
+                {'index': 0x2000, 'sub_index': 0, 'type': 'int32', 'default': 0},  # PVT_KP x1000
+                {'index': 0x2001, 'sub_index': 0, 'type': 'int32', 'default': 0},  # PVT_KD x1000
+                {'index': 0x6060, 'sub_index': 0, 'type': 'int8'},
+                {'index': 0x2ffd, 'sub_index': 0, 'type': 'uint8', 'default': 0},
+            ]}]
+            cfg['sdo'].append({'index': 0x6072, 'sub_index': 0, 'type': 'int16',
+                               'value': joint.max_torque_permille})
         if joint.pdo_profile == 'legacy':
             # Firmware 5.12 has fixed base PDOs, with 0x5FFE padding in both
             # directions and no 0x1603 / 0x60B2 torque-offset objects.
@@ -286,7 +364,7 @@ class HardwareConfig:
                 for channel in pdo['channels']:
                     if channel['index'] in (0x2ffd, 0x2ffe):
                         channel['index'] = 0x5ffe
-        if arm and joint.supports_torque_offset:
+        if full and joint.supports_torque_offset:
             # 0x60B2 torque offset (CSP feedforward). The drive carries it in its
             # optional RxPDO 0x1603 (0x60B0, 0x60B1, 0x60B2: the vendor's CSP
             # mapping, firmware 26042402+), assigned next to 0x1600, both at their
@@ -296,13 +374,30 @@ class HardwareConfig:
                 {'index': 0x60b1, 'sub_index': 0, 'type': 'int32', 'default': 0},   # velocity offset
                 {'index': 0x60b2, 'sub_index': 0, 'type': 'int16', 'default': 0},   # torque offset
             ]})
+        if joint.drive_telemetry:
+            # The vendor's TxPDO 0x1A02 is 0x1A00 plus motor temperature, drive temperature
+            # and supply voltage, at its default contents (MT-Device_260424.xml), so only
+            # the 0x1C13 assignment changes, no remapping. The values are raw: the ESI
+            # gives no units, so check them against a meter and room temperature.
+            cfg['tpdo'] = [{'index': 0x1a02, 'channels': [
+                {'index': 0x6041, 'sub_index': 0, 'type': 'uint16', 'state_interface': 'status_word'},
+                {'index': 0x6064, 'sub_index': 0, 'type': 'int32'},
+                {'index': 0x606c, 'sub_index': 0, 'type': 'int32'},
+                {'index': 0x6077, 'sub_index': 0, 'type': 'int16'},
+                {'index': 0x603f, 'sub_index': 0, 'type': 'uint16'},
+                {'index': 0x2009, 'sub_index': 0, 'type': 'int16', 'state_interface': 'motor_temperature'},
+                {'index': 0x200c, 'sub_index': 0, 'type': 'int16', 'state_interface': 'drive_temperature'},
+                {'index': 0x200a, 'sub_index': 0, 'type': 'uint16', 'state_interface': 'voltage'},
+                {'index': 0x6061, 'sub_index': 0, 'type': 'int8', 'state_interface': 'mode_of_operation'},
+                {'index': 0x2ffe, 'sub_index': 0, 'type': 'uint8'},
+            ]}]
         for pdo in cfg['rpdo']:
             for ch in pdo['channels']:
                 index = ch['index']
                 if index == 0x607a:
                     ch['factor'] = cmd_pos_factor
                     ch['offset'] = cmd_pos_offset
-                    if arm:
+                    if arm or mit:
                         ch['command_interface'] = 'position'
                 elif index == 0x60b2:
                     ch['factor'] = joint.effort_command()
@@ -313,22 +408,32 @@ class HardwareConfig:
                     ch['command_interface'] = 'velocity_offset'
                 elif index == 0x60ff:
                     ch['factor'] = joint.velocity_command()
-                    if self.command_interface == 'velocity':
+                    if self.command_interface == 'velocity' or mit:
                         ch['command_interface'] = 'velocity'
                 elif index == 0x6071:
                     ch['factor'] = joint.effort_command()
-                    if self.command_interface == 'effort' or arm:
+                    if self.command_interface == 'effort' or full or mit:
                         ch['command_interface'] = 'effort'
+                elif index in (0x2000, 0x2001):
+                    # gains are magnitudes: no direction sign; the drive wants x1000
+                    ch['factor'] = 1000.0
+                    ch['command_interface'] = 'mit_kp' if index == 0x2000 else 'mit_kd'
                 elif index == 0x6072:
                     ch['default'] = joint.max_torque_permille
-                    if arm:
+                    if gripper:
+                        # the driver only writes a channel's `default` when the channel has
+                        # a command interface; without one 0x6072 went out as 0, which the
+                        # RMD-X reads as its stall-current limit, not the cap (2026-11-26).
+                        # Nothing claims this one: it stays NaN, so the default is sent.
+                        ch['command_interface'] = 'max_torque'
+                    if full and not self.arm_mit:
                         # the ArmController writes the command's torque clamp here
                         # a magnitude: no direction sign
                         ch['factor'] = abs(joint.effort_command())
                         ch['command_interface'] = 'max_torque'
                 elif index == 0x6060:
                     ch['default'] = self.mode_of_operation
-                    if arm:
+                    if full or mit:
                         ch['command_interface'] = 'mode_of_operation'
         for pdo in cfg['tpdo']:
             for ch in pdo['channels']:
@@ -360,7 +465,17 @@ class HardwareConfig:
                 'command_interfaces': [name for name in self.command_interfaces
                                        if name not in ('torque_offset', 'velocity_offset') or
                                        joint.supports_torque_offset],
+                'state_interfaces': list(TELEMETRY_STATE_INTERFACES) if joint.drive_telemetry else [],
             })
+        if self.gripper is not None:
+            g = self.gripper
+            path = os.path.join(out_dir, 'drive_%02d_%s.yaml' % (g.bus_position, g.name))
+            with open(path, 'w') as f:
+                yaml.safe_dump(self.slave_config(g, gripper=True), f, sort_keys=False)
+            ethercat.append({'name': g.name, 'position': g.bus_position, 'slave_config': path,
+                             'command_interfaces': ['position', 'max_torque'],
+                             'state_interfaces': list(TELEMETRY_STATE_INTERFACES) if g.drive_telemetry else []})
+            ethercat.sort(key=lambda e: e['position'])
         manifest = {
             'use_mock_hardware': bool(use_mock_hardware),
             'control_frequency': float(control_frequency),
@@ -387,9 +502,13 @@ class HardwareConfig:
         local_motion = relative and (self.calibration.get('commissioning') or {}).get('relative_motion', False)
         params = {
             'joints': [j.name for j in self.joints],
-            'max_torque': [float(rows.get(j.name, {}).get('max_torque_nm') or j.max_effort)
+            # the RT clamps: rt_max_* (the datasheet ratings) when set, else the procedure
+            # limits; arm_stack procedures send their own max_torque_nm with every command
+            'max_torque': [float(rows.get(j.name, {}).get('rt_max_torque_nm')
+                                 or rows.get(j.name, {}).get('max_torque_nm') or j.max_effort)
                            for j in self.joints],
-            'max_velocity': [float(rows.get(j.name, {}).get('max_vel_rad_s') or j.max_velocity)
+            'max_velocity': [float(rows.get(j.name, {}).get('rt_max_vel_rad_s')
+                                   or rows.get(j.name, {}).get('max_vel_rad_s') or j.max_velocity)
                              for j in self.joints],
             'soft_lower': [_finite(j.position_limits[0], -1e9) for j in self.joints],
             'soft_upper': [_finite(j.position_limits[1], 1e9) for j in self.joints],
@@ -398,15 +517,23 @@ class HardwareConfig:
             'kd_fallback': [max(float(g.get('kd', 0.0)), j.damping)
                             for g, j in zip(gains, self.joints)],
             'watchdog_s': 0.05,
-            'write_max_torque': True,
+            # MIT layout: no 0x6072 in the RxPDO, the cap is the fixed SDO one, and the CSP
+            # backstop only detects and yields (measured torque against feedforward + margin)
+            'write_max_torque': not self.arm_mit,
+            'mit': self.arm_mit,
+            # CSP contact backstop: every joint needs csp_torque_margin_nm, else off
+            'csp_torque_margin': ([float(rows[j.name]['csp_torque_margin_nm']) for j in self.joints]
+                                  if all(rows.get(j.name, {}).get('csp_torque_margin_nm') for j in self.joints)
+                                  else []),
             'drive_feedback': True,
+            'fault_reset': 'reset_fault' in self.command_interfaces,
             'hold_on_startup': True,
             'hold_on_timeout': True,
             'hold_only': relative and not local_motion,
             'position_only': relative,
             'gravity_enabled': self.calibration.get('coordinate_frame') != 'relative' and
                 bool(self.calibration.get('link_inertials')) and
-                (self.calibration.get('gravity_validation') or {'passed': True}).get('passed', False),
+                gravity_usable(self.calibration.get('gravity_validation')),
             'torque_offset_enabled': [j.supports_torque_offset for j in self.joints],
             # planned velocity into 0x60B1 in CSP (0: off); joints without 0x1603 get none
             'velocity_ff_gain': float(arm_config.get('velocity_ff_gain', 1.0)),
@@ -458,13 +585,36 @@ class HardwareConfig:
             params['link_mass_values'] = list(masses.values())
         return params
 
+    def gripper_controller_yaml(self):
+        """{} or the gripper's ParallelGripperCommand action controller (its type is added to
+        controller_manager by controllers_yaml): ~/gripper_cmd, position goal in rad. The grip
+        force is the drive's fixed 0x6072 cap (max_torque_permille); a stall at the cap is a
+        grasp (allow_stalling), not a failure."""
+        if self.gripper is None:
+            return {}
+        return {GRIPPER_CONTROLLER: {'ros__parameters': {
+            'joint': self.gripper.name,
+            'state_interfaces': ['position', 'velocity'],
+            'allow_stalling': True,
+            'stall_velocity_threshold': 0.01,
+            'stall_timeout': 0.5,
+            'goal_tolerance': 0.02,
+            'max_effort': self.gripper.max_torque_permille * float(self.gripper.model['effort_nm_per_permille']),
+        }}}
+
     def controller_parameters(self, command_timeout=0.1, soft_margin=0.1):
         """ros__parameters for the SafeCommandController."""
         if self.command_interface == 'velocity':
             max_command = [j.max_velocity for j in self.joints]
         else:
             max_command = [j.max_effort for j in self.joints]
-        return {
+        extra = {}
+        if self.control_mode == 'mit':
+            # max_command caps tau_ff; these cap the rest of the MIT tuple
+            extra = {'max_velocity': [j.max_velocity for j in self.joints],
+                     'max_kp': [self.mit_max_kp] * len(self.joints),
+                     'max_kd': [self.mit_max_kd] * len(self.joints)}
+        return {**extra, 
             'joints': [j.name for j in self.joints],
             'interface_name': self.command_interface,
             'command_timeout': float(command_timeout),
@@ -486,11 +636,14 @@ class HardwareConfig:
                     'joint_state_broadcaster': {
                         'type': 'joint_state_broadcaster/JointStateBroadcaster'},
                     name: {'type': 'wisco_ethercat_ros2_hw/ArmController'},
+                    **({GRIPPER_CONTROLLER: {'type': 'parallel_gripper_action_controller/GripperActionController'}}
+                       if self.gripper is not None else {}),
                 }},
                 'joint_state_broadcaster': {'ros__parameters': {
                     'update_rate': int(min(joint_state_rate, update_rate))}},
                 name: {'ros__parameters': self.arm_controller_parameters(arm_config,
                                                                          calibration_file)},
+                **self.gripper_controller_yaml(),
             }
         return {
             'controller_manager': {'ros__parameters': {
@@ -503,6 +656,15 @@ class HardwareConfig:
                 'update_rate': int(min(joint_state_rate, update_rate))}},
             name: {'ros__parameters': self.controller_parameters(command_timeout)},
         }
+
+
+def gravity_usable(validation):
+    """A gravity fit the controller may use: it passed its validation, or an operator
+    accepted a failed one (`accepted: true` with a reason in the calibration file, for a
+    fit that is still better than none, e.g. a temporary tool). No validation block: usable."""
+    if validation is None:
+        return True
+    return bool(validation.get('passed', False) or validation.get('accepted', False))
 
 
 def _finite(value, fallback):

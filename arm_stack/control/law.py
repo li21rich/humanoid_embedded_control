@@ -86,7 +86,9 @@ class ControlLaw:
         self.upper = np.asarray(soft_upper, float)
         self.kd_fallback = np.asarray(kd_fallback, float)
         self.margin = soft_margin
-        self.limit_stiffness = 4.0 * self.max_torque / max(soft_margin, 1e-3)
+        # 10 x max_torque per rad; mirrors arm_law.hpp (80 x rattled and went unstable
+        # on arm01 when pushed into, 2026-11-27)
+        self.limit_stiffness = 0.5 * self.max_torque / max(soft_margin, 1e-3)
         self.payload = None       # (kg, x, y, z) in tool0, sticky across commands
 
     def gravity(self, q) -> np.ndarray:
@@ -153,6 +155,10 @@ class ControlLaw:
         return LawOutput('T', q.copy(), tau, clamped, limit_hit, False)
 
     def _clamp(self, tau, clamp):
-        limit = self.max_torque if clamp is None else np.minimum(self.max_torque, clamp)
+        limit = self.max_torque
+        if clamp is not None:
+            # NaN entries = not set (as arm_law.hpp): the joint keeps max_torque
+            c = np.broadcast_to(np.asarray(clamp, float), limit.shape)
+            limit = np.where(np.isfinite(c), np.minimum(limit, np.abs(np.nan_to_num(c))), limit)
         out = np.clip(tau, -limit, limit)
         return out, bool(np.any(out != tau))

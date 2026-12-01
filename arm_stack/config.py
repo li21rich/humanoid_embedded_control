@@ -76,6 +76,9 @@ class JointSpec:
     counts_per_rev: int
     rated_current_a: float
     kt_nominal_nm_per_a: float
+    # Procedure limits: what every arm_stack stage and operator mode clamps to and
+    # scales its excitation from (the clients send max_torque_nm as the torque clamp of
+    # any command that has none).
     max_torque_nm: float
     max_vel_rad_s: float
     peak_torque_nm: float
@@ -84,6 +87,19 @@ class JointSpec:
     nulls: List[str] = field(default_factory=list)  # fields that fell back to the model table
     serial: Optional[str] = None                    # actuator serial (bench rig runs)
     hard_stops: bool = True                         # false: no physical stop; `arm limits` keeps the URDF range
+    # The RT controller's own clamps (rt_max_torque_nm / rt_max_vel_rad_s in the joint
+    # config, default: the procedure limits): the Orin streams (~/joint_position,
+    # ~/joint_torque, ~/goto) and commands that ask for more run up to these.
+    rt_max_torque_nm: float = 0.0
+    rt_max_vel_rad_s: float = 0.0
+    # CSP contact backstop margin (Nm, None = off): see csp_torque_margin in arm_controller.hpp
+    csp_torque_margin_nm: Optional[float] = None
+
+    def __post_init__(self):
+        if not self.rt_max_torque_nm:
+            self.rt_max_torque_nm = self.max_torque_nm
+        if not self.rt_max_vel_rad_s:
+            self.rt_max_vel_rad_s = self.max_vel_rad_s
 
 
 @dataclass
@@ -182,12 +198,20 @@ def load_arm(path: str = 'config/arms/arm01.yaml',
         rated = float(pick('rated_current_a', model.get('rated_current_a', 10.0)))
         torque_ceiling = 'peak_effort_nm' if row.get('use_peak_torque_limit') is True else 'rated_torque_nm'
         for key, cap_key in (('max_torque_nm', torque_ceiling),
-                             ('max_vel_rad_s', 'no_load_velocity_rad_s')):
+                             ('max_vel_rad_s', 'no_load_velocity_rad_s'),
+                             ('rt_max_torque_nm', torque_ceiling),
+                             ('rt_max_vel_rad_s', 'max_velocity_rad_s')):   # rated speed
             value, cap = row.get(key), model.get(cap_key)
             if value is not None and cap is not None and float(value) > float(cap):
                 raise ValueError('%s: %s %.3g is above the %s datasheet %s %.3g (%s)'
                                  % (row['name'], key, float(value), row['model'], cap_key,
                                     float(cap), path))
+        for key in ('torque_nm', 'vel_rad_s'):
+            rt, proc = row.get('rt_max_' + key), row.get('max_' + key)
+            if rt is not None and proc is not None and float(rt) < float(proc):
+                raise ValueError('%s: rt_max_%s %.3g is below max_%s %.3g: the RT clamp would '
+                                 'cut the procedures short (%s)' % (row['name'], key, float(rt), key,
+                                                                    float(proc), path))
         joints.append(JointSpec(
             name=row['name'],
             bus_position=int(row['bus_position']),
@@ -205,6 +229,10 @@ def load_arm(path: str = 'config/arms/arm01.yaml',
             nulls=nulls,
             serial=None if row.get('serial') is None else str(row['serial']),
             hard_stops=bool(row.get('hard_stops', True)),
+            rt_max_torque_nm=float(row.get('rt_max_torque_nm') or 0.0),
+            rt_max_vel_rad_s=float(row.get('rt_max_vel_rad_s') or 0.0),
+            csp_torque_margin_nm=(None if row.get('csp_torque_margin_nm') is None
+                                  else float(row['csp_torque_margin_nm'])),
         ))
     return ArmConfig(
         arm=raw['arm'], path=path, urdf=resolve(raw.get('urdf', 'urdf/arm01/arm01.urdf')),
@@ -248,11 +276,15 @@ def empty_calibration(arm: ArmConfig) -> Dict[str, Any]:
 class CalibrationStore:
     """config/calib/<arm>/<date>_v<N>.yaml, append-only."""
 
-    def __init__(self, arm: ArmConfig, root: Optional[str] = None, serial: Optional[str] = None):
+    def __init__(self, arm: ArmConfig, root: Optional[str] = None, serial: Optional[str] = None,
+                 pin: Optional[int] = None):
         """serial: one actuator on the bench rig; its versions go to <arm>/<serial>/
-        and carry `actuator_serial`, since Kt and friction vary unit to unit."""
+        and carry `actuator_serial`, since Kt and friction vary unit to unit.
+        pin: use version `pin` as the current calibration instead of the newest
+        (`--calib-version`); a pinned store is read-only."""
         self.arm = arm
         self.serial = serial
+        self.pin = None if pin is None else int(pin)
         self.dir = os.path.join(root or resolve('config/calib'), arm.arm)
         if serial:
             self.dir = os.path.join(self.dir, re.sub(r'[^A-Za-z0-9_.-]', '_', str(serial)))
@@ -262,6 +294,11 @@ class CalibrationStore:
 
     def latest_path(self) -> Optional[str]:
         v = self.versions()
+        if self.pin is not None:
+            hit = [p for p in v if int(re.search(r'_v(\d+)\.yaml$', p).group(1)) == self.pin]
+            if not hit:
+                raise ValueError('calibration version %d is not in %s' % (self.pin, self.dir))
+            return hit[0]
         return v[-1] if v else None
 
     def latest(self) -> Dict[str, Any]:
@@ -269,8 +306,11 @@ class CalibrationStore:
         return load_yaml(path) if path else empty_calibration(self.arm)
 
     def write(self, stage: str, updates: Dict[str, Any], date: Optional[str] = None) -> str:
-        """New version = latest with `updates` merged in; returns its path."""
+        """New version = latest with `updates` merged in; returns its path. Pinned
+        (--calib-version N): N with `updates` merged in, numbered after the newest
+        version, so it becomes the newest (the one a launch loads by default)."""
         base = copy.deepcopy(self.latest())
+        newest = self.versions()
         unknown = set(updates) - set(CALIB_FIELDS)
         if unknown:
             raise ValueError('not calibration fields: %s' % sorted(unknown))
@@ -285,7 +325,11 @@ class CalibrationStore:
                 base[key] = merged
             else:
                 base[key] = value
-        base['version'] = int(base.get('version') or 0) + 1
+        if self.pin is not None:
+            base['version'] = max(int(re.search(r'_v(\d+)\.yaml$', p).group(1)) for p in newest) + 1
+            stage = '%s on v%d' % (stage, self.pin)
+        else:
+            base['version'] = int(base.get('version') or 0) + 1
         base['date'] = date or _dt.date.today().isoformat()
         base['git_sha'] = git_sha()
         base['joint_config_hash'] = self.arm.hash()

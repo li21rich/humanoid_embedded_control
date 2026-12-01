@@ -11,6 +11,14 @@ the up and down means are averaged so friction cancels. h is fit by
 regularized least squares (prior = URDF), since some first-moment directions
 are unobservable from joint torques and stay at their URDF values.
 
+`--fit-tool` (a tool or gripper bolted on): keeps the calibrated arm (its link
+fits and joint springs) and fits only what the tool adds to link7, a mass and
+a first moment (4 numbers), to the torque the calibrated model leaves over:
+
+    tau(q) - tau_model(q) = Y0_7(q) m_tool + Y_7(q) h_tool
+
+`--from-data FILE` refits a saved run (arm_logs/gravity_*.yaml) without moving.
+
 Pass: torque residual under 5% of each joint's peak gravity torque on 10
 held-out poses. A center of mass that moves more than 10 mm from the URDF
 is flagged: check that link's CAD and wiring before trusting the fit.
@@ -26,6 +34,15 @@ from .common import DEG, StageContext, StageResult, poses_clear_of_keep_out, ran
 RESIDUAL_FRACTION = 0.05
 LOADED_NM = 0.5       # peak gravity above which a joint must beat the URDF (J1-J4 on arm01)
 COM_FLAG_M = 0.010
+# Direction guard (2026-11-27): J5/J6 ran reversed on arm01 for three days and every
+# gravity fit failed in ways that looked like gripper / kt / cable problems. A reversed
+# joint (or a wrong zero) shows up plainly as holding torque that runs against the model's
+# gravity across the poses: on the pre-flip data, correlation -0.97 / -0.98 on J5 / J6 with
+# the gripper modelled; every joint is +0.90..+1.00 once fixed. Judged only where the model
+# swings well over what a pose repeats to.
+SIGN_CORR_MIN = 0.8
+SIGN_SWING_MIN_NM = 0.3
+SIGN_SWING_REPEATS = 3.0
 SWEEP = 2 * DEG
 SPEED = 0.056         # rad/s through each pose (0.04 until 2026-11-23, +40% on request)
 MOVE_SPEED = 0.56     # rad/s between poses (was the 0.4 calibration cap, +40%)
@@ -87,17 +104,58 @@ def residuals(model, Q, T):
     return np.array([tau - model.gravity(q) for q, tau in zip(Q, T)])
 
 
+def sign_agreement(model, Q, T, repeat_nm):
+    """Per joint: correlation of measured holding torque with model gravity over the
+    poses, and whether the model swings enough there for it to mean anything."""
+    G = np.array([model.gravity(q) for q in Q])
+    T = np.asarray(T, float)
+    g, t = G - G.mean(axis=0), T - T.mean(axis=0)
+    corr = (g * t).sum(axis=0) / np.sqrt((g * g).sum(axis=0) * (t * t).sum(axis=0) + 1e-12)
+    swing = np.ptp(G, axis=0)
+    testable = swing >= np.maximum(SIGN_SWING_MIN_NM, SIGN_SWING_REPEATS * np.asarray(repeat_nm, float))
+    return corr, testable
+
+
+def direction_guard(result: StageResult, model, data, repeat_nm, names) -> StageResult:
+    """Refuse a gravity fit (nothing written, --force included) when a joint's torque
+    does not follow gravity: fitting masses around a reversed joint only hides it."""
+    corr, testable = sign_agreement(model, [q for q, _ in data], [t for _, t in data], repeat_nm)
+    result.metrics['gravity_correlation'] = corr.tolist()
+    result.lines.append('torque vs model gravity (correlation; a reversed joint or wrong zero runs against it): '
+                        + ', '.join('%s %+.2f%s' % (n, c, '' if ok else ' (n/a)')
+                                    for n, c, ok in zip(names, corr, testable)))
+    bad = testable & (corr < SIGN_CORR_MIN)
+    for i in np.flatnonzero(bad):
+        result.flags.append('%s: holding torque %s model gravity (correlation %+.2f over %d poses): reversed '
+                            'direction or wrong zero. Check it by eye (arm joint-test) before any gravity fit. '
+                            'Nothing written, --force included.'
+                            % (names[i], 'runs AGAINST' if corr[i] < 0 else 'does not follow', corr[i], len(data)))
+    if bad.any():
+        # on arm01's pre-flip data the reversed J5 / J6 swung too little to judge and J7
+        # tripped instead: the unjudged joints are suspects too
+        if (~testable).any():
+            result.flags.append('also check by eye (too little gravity swing to judge): %s'
+                                % ', '.join(n for n, ok in zip(names, testable) if not ok))
+        result.passed = False
+        result.writes = {}
+    return result
+
+
 def measure_static_pose(ctx, q, clamp):
-    """Average settled holding torque after approaching from both directions."""
+    """Average settled holding torque after approaching from both directions. With a
+    calibrated gravity model (link_inertials) the hold uses its feedforward, so the drive
+    holds the pose instead of sagging; the measured 0x6077 torque is the full holding
+    torque either way. Autocal (no model yet) holds on the position loop alone."""
+    gff = bool(ctx.calibration.get('link_inertials'))
     clearance = np.minimum(q - ctx.model.lower, ctx.model.upper - q)
     approach = np.minimum(0.25 * DEG, 0.5 * clearance)
     reads = []
     for direction in (-1, 1):
         move_to(ctx.client, q + direction * approach, max_speed=ctx.motion_speed,
-                gravity_ff=False, torque_clamp=clamp)
+                gravity_ff=gff, torque_clamp=clamp)
         move_to(ctx.client, q, max_speed=ctx.motion_speed, settle=1.0,
-                gravity_ff=False, torque_clamp=clamp)
-        reads.append(hold_and_average(ctx.client, 0.5, q, gravity_ff=False, torque_clamp=clamp))
+                gravity_ff=gff, torque_clamp=clamp)
+        reads.append(hold_and_average(ctx.client, 0.5, q, gravity_ff=gff, torque_clamp=clamp))
         if np.max(np.abs(reads[-1]['q'] - q)) > 1 * DEG:
             raise RuntimeError('A joint failed to reach its gravity measurement pose within 1 degree.')
     return np.mean([r['tau'] for r in reads], axis=0), np.mean([r['q'] for r in reads], axis=0)
@@ -187,14 +245,140 @@ def poses_near_hanging(model, arm, count, rng, zones, reach_deg=NEAR_HANGING_DEG
     raise RuntimeError('could not draw %d poses near hanging clear of the keep-out zones' % count)
 
 
+def fit_tool(model, Q, T):
+    """Mass and first moment (link7 frame) the tool adds, fitted to the residual of the
+    calibrated model; returns (mass_kg, h (3,), the link it went on)."""
+    from scipy.optimize import lsq_linear
+    links = model.link_names()
+    k = len(links) - 1
+    rows, rhs = [], []
+    for q, tau in zip(Q, T):
+        moments, masses = model.gravity_first_moment_regressor(q)
+        rows.append(np.column_stack([masses[:, k], moments[:, 3 * k:3 * k + 3]]))
+        rhs.append(tau - model.gravity(q))
+    fit = lsq_linear(np.vstack(rows), np.concatenate(rhs),
+                     bounds=([0.0, -np.inf, -np.inf, -np.inf], [np.inf] * 4))
+    return float(fit.x[0]), fit.x[1:], links[k]
+
+
+def with_tool(model, mass, h, link):
+    """Calibrated link inertials with the tool merged into `link` (mass and first moment
+    add; the inertia tensor stays the link's: static gravity does not see it)."""
+    out = {}
+    m_all, h_all = model.masses(), model.first_moments()
+    for k, name in enumerate(model.link_names()):
+        m, hk = float(m_all[k]), h_all[3 * k:3 * k + 3]
+        if name == link:
+            m, hk = m + mass, hk + h
+        out[name] = {'mass_kg': m, 'com_m': (hk / m).tolist()}
+    return out
+
+
+def strip_tool(model, calibration):
+    """model with the tool a previous --fit-tool merged into its link taken back off, and
+    that tool (None if the calibration has none). The refit is then of the whole tool, not a
+    correction on top of the old one (whose mass is bounded at >= 0)."""
+    gv = calibration.get('gravity_validation') or {}
+    tool = gv.get('tool') if gv.get('fit_tool') else None
+    if not tool or not tool.get('mass_kg'):
+        return model, None
+    mass = float(tool['mass_kg'])
+    h = mass * np.asarray(tool['com_m'], float)
+    out = model.copy()
+    out.apply_calibration({'link_inertials': with_tool(out, -mass, -h, tool['link'])})
+    return out, tool
+
+
+def run_tool(ctx, data, n_fit, n_test, repeat_nm, friction_nm, source) -> StageResult:
+    arm = ctx.arm
+    model, old_tool = strip_tool(ctx.model.copy(), ctx.calibration)
+    fit, test = data[:n_fit], data[n_fit:n_fit + n_test]
+    Qf, Tf = [d[0] for d in fit], [d[1] for d in fit]
+    Qt, Tt = [d[0] for d in test], [d[1] for d in test]
+    before = np.abs(residuals(model, Qt, Tt)).max(axis=0)
+    current = np.abs(residuals(ctx.model, Qt, Tt)).max(axis=0)   # the calibration as it is now
+    mass, h, link = fit_tool(model, Qf, Tf)
+    inertials = with_tool(model, mass, h, link)
+    model.apply_calibration({'link_inertials': inertials})
+    peak_g = model.peak_gravity_torque()
+    worst = np.abs(residuals(model, Qt, Tt)).max(axis=0)
+    from ..units import Units
+    count_nm = np.abs(Units(arm, ctx.calibration).nm_per_permille())
+    allowed = np.maximum(np.maximum(RESIDUAL_FRACTION * peak_g, count_nm), repeat_nm)
+    loaded = peak_g >= LOADED_NM
+    # the same rule as the full fit: better than before on every loaded joint (here
+    # "before" is the calibrated arm without the tool), and within the allowance or
+    # under the joint's friction
+    beats = (worst < before) | ~loaded
+    within = (worst < allowed) | (worst < friction_nm)
+    passed = bool(np.all(beats & within))
+    com = h / mass if mass > 1e-6 else np.zeros(3)
+    lines = ['tool fit on top of calibration v%s (%s): the arm\'s link fits and springs are kept%s'
+             % (ctx.calibration.get('version'), source,
+                '; its %.3f kg tool taken off and refitted from scratch' % old_tool['mass_kg'] if old_tool else ''),
+             'tool on %s: mass %.3f kg, COM [%+.4f %+.4f %+.4f] m in the %s frame (%.0f mm from its origin)'
+             % (link, mass, com[0], com[1], com[2], link, 1e3 * np.linalg.norm(com))]
+    for i, name in enumerate(arm.names):
+        ok = beats[i] and within[i]
+        lines.append('%-15s held-out residual %.3f Nm (v%s now %.3f, without tool %.3f; peak gravity %.2f Nm, '
+                     'repeat %.3f, friction %.3f)%s' % (name, worst[i], ctx.calibration.get('version'), current[i],
+                                                       before[i], peak_g[i], repeat_nm[i], friction_nm[i],
+                                                       '' if ok else '  <-- FAIL'))
+    flags = []
+    if not passed:
+        flags.append('a rigid tool on %s does not explain the change: forces no mass explains (a cable '
+                     'pulling on the arm, a shaking measurement: try --static) or a tool that shifts as the '
+                     'wrist turns' % link)
+    poses = [q.tolist() for q, _ in data]
+    return direction_guard(StageResult('gravity', passed,
+                       {'residual_nm': worst.tolist(), 'before_nm': before.tolist(),
+                        'current_calibration_nm': current.tolist(),
+                        'repeat_nm': list(map(float, repeat_nm)), 'friction_nm': list(map(float, friction_nm)),
+                        'tool_mass_kg': mass, 'tool_com_m': com.tolist(), 'tool_link': link,
+                        'measured_poses_rad': poses, 'holding_torques_nm': [t.tolist() for _, t in data],
+                        'fit_poses': [q.tolist() for q in Qf], 'test_poses': [q.tolist() for q in Qt]},
+                       {'link_inertials': inertials,
+                        'gravity_validation': {'passed': passed, 'fit_masses': False, 'fit_tool': True,
+                                               'tool': {'link': link, 'mass_kg': mass, 'com_m': com.tolist()},
+                                               'max_residual_nm': worst.tolist(),
+                                               'friction_nm': list(map(float, friction_nm)),
+                                               'poses_rad': poses}},
+                       lines, flags), model, data, repeat_nm, arm.names)
+
+
+def run_from_data(ctx: StageContext, path: str, fit_tool: bool = True,
+                  fit_masses: bool = False) -> StageResult:
+    """--from-data: refit a saved gravity run, no motion (the tool fit with --fit-tool,
+    else the link fit)."""
+    import yaml
+    with open(path) as f:
+        m = yaml.safe_load(f)['metrics']
+    Q = [np.array(q) for q in m['measured_poses_rad']]
+    T = [np.array(t) for t in m['holding_torques_nm']]
+    n_fit, n_test = len(m['fit_poses']), len(m['test_poses'])
+    data = list(zip(Q, T))
+    if fit_tool:
+        return run_tool(ctx, data, n_fit, n_test, np.array(m['repeat_nm']), np.array(m['friction_nm']), path)
+    return fit_links(ctx, data, n_fit, n_test, np.array(m['repeat_nm']), np.array(m['friction_nm']),
+                     fit_masses=fit_masses, source=path)
+
+
 def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bool = False,
-        static: bool = False) -> StageResult:
+        static: bool = False, fit_tool: bool = False, from_data: str = None) -> StageResult:
+    if from_data:
+        return run_from_data(ctx, from_data, fit_tool=fit_tool, fit_masses=fit_masses)
+    if fit_tool and fit_masses:
+        raise ValueError('--fit-tool and --fit-masses: pick one')
     client, arm = ctx.client, ctx.arm
+    if not ctx.sim:
+        # the gripper in one place for every pose (and the same place as rest): open, its
+        # jaws sit out on the rail (J6 repeated only to 0.32 Nm that way, 2026-11-27)
+        from ..control.show import park_gripper
+        print(park_gripper(arm, client))
     model = ctx.model.copy()
     n_fit = n_fit or N_FIT
     n_test = n_test or N_TEST
     home = safe_home(model)
-    peak_g = model.peak_gravity_torque()
     peak = np.array([j.peak_torque_nm for j in arm.joints])
     zones = getattr(arm, 'keep_out', [])
     n_near_fit, n_near_test = min(N_NEAR_FIT, n_fit // 3), min(N_NEAR_TEST, n_test // 2)
@@ -226,7 +410,20 @@ def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bo
     data = data[:n_fit + n_test]
     repeat_nm = (np.max([np.abs(r[1] - d[1]) for r, d in zip(repeats, data[n_fit:])], axis=0)
                  if repeats else np.zeros(model.n))
-    fit, test = data[:n_fit], data[n_fit:]
+    friction_nm = np.median(np.array(frictions), axis=0) if frictions else np.zeros(model.n)
+    if fit_tool:
+        return run_tool(ctx, data, n_fit, n_test, repeat_nm, friction_nm, 'measured now')
+    return fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=fit_masses, static=static)
+
+
+def fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=False, static=False,
+              source='measured now') -> StageResult:
+    """The link fit (first moments, or masses + springs with fit_masses) on measured
+    (q, tau) pairs: the first n_fit fit, the next n_test are held out."""
+    arm = ctx.arm
+    model = ctx.model.copy()
+    peak_g = model.peak_gravity_torque()
+    fit, test = data[:n_fit], data[n_fit:n_fit + n_test]
     Qf, Tf = [d[0] for d in fit], [d[1] for d in fit]
     Qt, Tt = [d[0] for d in test], [d[1] for d in test]
     if static and np.any(np.ptp(Qf, axis=0) < 0.1 * (model.upper - model.lower)):
@@ -266,13 +463,14 @@ def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bo
     # and (b) each joint's held-out error is within the 5%/count/repeat allowance or below
     # that joint's friction measured in this run (median up/down half-difference), which
     # the drive's position loop absorbs anyway.
-    friction_nm = np.median(np.array(frictions), axis=0) if frictions else np.zeros(model.n)
     loaded = peak_g >= LOADED_NM
     beats_urdf = (worst < before) | ~loaded
     within = (worst < allowed) | (worst < friction_nm)
     passed = bool(np.all(beats_urdf & within))
 
     lines, flags = [], []
+    if source != 'measured now':
+        lines.append('link fit on top of calibration v%s, from %s' % (ctx.calibration.get('version'), source))
     inertials = {}
     links = model.link_names()
     # only the identifiable part of the change says anything about the hardware;
@@ -315,7 +513,7 @@ def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bo
     cond = float(sv[0] / sv[sv > sv[0] * 1e-9][-1]) if len(sv) else float('nan')
     rank = int(np.sum(sv > sv[0] * 1e-6))
     lines.append('regressor rank %d of %d first-moment parameters (rest held at URDF values)' % (rank, len(h)))
-    return StageResult('gravity', passed,
+    return direction_guard(StageResult('gravity', passed,
                        {'residual_frac': frac.tolist(), 'residual_nm': worst.tolist(),
                         'repeat_nm': repeat_nm.tolist(), 'friction_nm': friction_nm.tolist(),
                         'before_nm': before.tolist(), 'rank': rank, 'cond': cond,
@@ -328,4 +526,5 @@ def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bo
                                                     # gravity-check's pass rule and its in/out-of-range note
                                                     'friction_nm': friction_nm.tolist(),
                                                     'poses_rad': [q.tolist() for q, _ in data]}},
-                            **({'joint_springs': springs} if springs else {})), lines, flags)
+                            **({'joint_springs': springs} if springs else {})), lines, flags),
+        model, data, repeat_nm, arm.names)

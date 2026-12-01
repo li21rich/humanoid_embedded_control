@@ -6,6 +6,8 @@
 //
 //   Mode P (CSP): q_target -> 0x607A, tau_offset = g(q) + f(qd_d) + tau_ff -> 0x60B2
 //   Mode T (CST): tau = Kp(q_d - q) + Kd(qd_d - qd) + g(q) + f(qd) + tau_ff -> 0x6071
+//   Mode T (MIT, mode 5): the same law with the PD in the drive: q_d -> 0x607A,
+//     qd_d -> 0x60FF, Kp -> 0x2000, Kd -> 0x2001, g(q) + f(qd) + tau_ff -> 0x6071
 //
 // then torque and velocity clamps, soft limits, and a fallback to gravity comp
 // plus joint damping (in CST) when no command arrived within the watchdog.
@@ -27,6 +29,7 @@ enum Mode : int { kModeP = 0, kModeT = 1 };
 // CiA402 modes of operation (0x6060)
 constexpr int kCsp = 8;
 constexpr int kCst = 10;
+constexpr int kMit = 5;   // MyActuator PVT / MIT (vendor-specific)
 
 // Self-collision keep-out between two joints: while `gate` is below `gate_min`,
 // `joint` must stay within [lower, upper] (arm01: the upper arm hits the shoulder
@@ -105,6 +108,12 @@ struct LawOutput
   bool clamped = false;
   bool limit_hit = false;
   bool fallback = true;
+  // Mode T split for the drive's MIT mode: tau = pd_kp (pd_q - q) + pd_kd (pd_qd - qd)
+  // + pd_ff. pd_ok[i] is 0 where tau is not that sum (a soft-limit wall, the
+  // velocity-limit damping or a torque clamp changed it): the PD cannot go to the
+  // drive that cycle, only tau itself.
+  std::vector<double> pd_q, pd_qd, pd_kp, pd_kd, pd_ff;
+  std::vector<unsigned char> pd_ok;
 };
 
 inline double friction(const LawConfig & c, size_t i, double v)
@@ -125,6 +134,8 @@ inline void compute(
   const size_t n = q.size();
   out.q_target.resize(n);
   out.tau.resize(n);
+  for (auto * v : {&out.pd_q, &out.pd_qd, &out.pd_kp, &out.pd_kd, &out.pd_ff}) {v->resize(n);}
+  out.pd_ok.assign(n, 0);
   out.clamped = false;
   out.limit_hit = false;
 
@@ -150,12 +161,22 @@ inline void compute(
     out.mode = kModeT;
     for (size_t i = 0; i < n; ++i) {
       out.q_target[i] = q[i];
-      out.tau[i] = clamp_tau(i, g[i] - c.kd_fallback[i] * qd[i], false);
+      const double raw = g[i] - c.kd_fallback[i] * qd[i];
+      out.tau[i] = clamp_tau(i, raw, false);
+      out.pd_q[i] = q[i];
+      out.pd_qd[i] = 0.0;
+      out.pd_kp[i] = 0.0;
+      out.pd_kd[i] = c.kd_fallback[i];
+      out.pd_ff[i] = g[i];
+      out.pd_ok[i] = out.tau[i] == raw;
     }
     return;
   }
 
-  const double limit_k_scale = 4.0 / std::max(c.soft_margin, 1e-3);
+  // soft-limit wall stiffness: 10 x max_torque per rad (200 Nm/rad on arm01 J2). It runs
+  // from the PC, a few ms behind the arm; at 80 x (1600 Nm/rad) pushing J2 or the elbow
+  // into it rattled at ~25 Hz in MIT and grew to an 8 rad/s bounce in CST (2026-11-27).
+  const double limit_k_scale = 0.5 / std::max(c.soft_margin, 1e-3);
   // per-joint soft limits first, then the keep-outs on the clamped targets
   for (size_t i = 0; i < n; ++i) {
     double q_d = (i < cmd.q.size() && std::isfinite(cmd.q[i])) ? cmd.q[i] : q[i];
@@ -179,12 +200,24 @@ inline void compute(
       out.mode = kModeP;
       out.q_target[i] = q_d;
       out.tau[i] = clamp_tau(i, ff + tau_ff, true);
+      out.pd_q[i] = q_d;
+      out.pd_qd[i] = qd_d;
+      out.pd_kp[i] = out.pd_kd[i] = 0.0;
+      out.pd_ff[i] = out.tau[i];
       continue;
     }
 
     out.mode = kModeT;
     out.q_target[i] = q[i];
-    double tau = or_zero(cmd.kp, i) * (q_d - q[i]) + or_zero(cmd.kd, i) * (qd_d - qd[i]) + ff + tau_ff;
+    const double kp = or_zero(cmd.kp, i);
+    const double kd = or_zero(cmd.kd, i);
+    double tau = kp * (q_d - q[i]) + kd * (qd_d - qd[i]) + ff + tau_ff;
+    const double pd_sum = tau;
+    out.pd_q[i] = q_d;
+    out.pd_qd[i] = qd_d;
+    out.pd_kp[i] = kp;
+    out.pd_kd[i] = kd;
+    out.pd_ff[i] = ff + tau_ff;
     // outside a soft limit: spring back in, never push further out
     const double over = q[i] - c.upper[i];
     const double under = c.lower[i] - q[i];
@@ -202,6 +235,8 @@ inline void compute(
       tau -= 5.0 * c.kd_fallback[i] * excess;
     }
     out.tau[i] = clamp_tau(i, tau, true);
+    // the drive takes gains as magnitudes only
+    out.pd_ok[i] = out.tau[i] == pd_sum && kp >= 0.0 && kd >= 0.0;
   }
 }
 

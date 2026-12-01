@@ -6,7 +6,10 @@
 //   ~/command (in)   [mode (0 P, 1 T), flags (1 gravity_ff, 2 ignore_soft_limits),
 //                     friction_ff_gain, q[n], qd[n], kp[n], kd[n], tau_ff[n],
 //                     torque_clamp[n]]
-//                    NaN = not set. A command older than watchdog_s (50 ms)
+//                    NaN = not set. A nonzero qd is followed between messages: the
+//                    target is extrapolated along it (up to watchdog_s), so a late
+//                    setpoint does not stop the arm for a moment (all modes).
+//                    A command older than watchdog_s (50 ms)
 //                    drops the arm into gravity comp + damping in CST, or, with
 //                    hold_on_timeout (hold_on_startup before the first command),
 //                    holds the pose in CSP with the gravity feedforward in 0x60B2.
@@ -58,9 +61,31 @@
 //                    (measured torque, Nm), stamped with the controller time.
 //
 //   ~/state (out)    [t (s, steady), mode, fallback, limit_hit, clamped,
-//                     q[n], qd[n], tau_measured[n], tau_out[n], q_target[n]]
-//                    every cycle, through a realtime publisher (try-lock; the
+//                     q[n], qd[n], tau_measured[n], tau_out[n], q_target[n],
+//                     status_word[n], mode_display[n], sent: mit_kp[n], mit_kd[n],
+//                     0x607A[n], 0x6071[n], 0x6072 cap (Nm)[n], 0x60B2 offset (Nm)[n]]
+//                    (NaN where the session has no such object) every cycle, through a realtime publisher (try-lock; the
 //                    non-RT thread publishes, the loop never blocks).
+//
+// CSP contact backstop (csp_torque_margin, per joint): in Mode P, a command with no
+// torque clamp (the Orin streams, ~/goto, the hold) caps 0x6072 at the feedforward it
+// needs (|gravity + friction + tau_ff| + the Coulomb kick) plus the margin, so a
+// collision pushes with at most the margin beyond holding the arm up. A joint at the
+// cap (measured torque >= 0.8 x cap) and pushed more than csp_yield_rad (3 deg) off its
+// target takes the target with it, so the
+// drive never stores a large error that would slam it back on release; the target
+// then walks back at csp_recover_speed (0.5 rad/s). Explicit
+// clamps (every arm_stack procedure) are used as they are; Mode T is not capped
+// (impedance is its own compliance).
+//
+// MIT (parameter mit, launch mit:=true): Mode T requests mode 5 instead of CST. Until
+// the drive shows 5 (and on any cycle a soft-limit wall, the velocity damping or a
+// clamp changed the law's PD sum) it gets kp = kd = 0 and the whole torque in 0x6071,
+// i.e. CST in mode 5. Once 5 shows, the PD crossfades into the drive over blend_s:
+// q_d -> 0x607A, qd_d -> 0x60FF, Kp/Kd -> 0x2000/0x2001, gravity + friction + tau_ff
+// -> 0x6071. The MIT RxPDO has no 0x6072, so write_max_torque is off (the drive keeps
+// its SDO cap) and the CSP backstop only detects and yields, on explicit clamps too
+// (the cap is then the command's clamp).
 //
 // Interfaces per joint: command position, effort, torque_offset,
 // mode_of_operation; state position, velocity, effort.
@@ -83,6 +108,15 @@
 // (0x6041 / 0x6061 with state_interface: in the slave config); tested against
 // test/mock/ (test_arm_controller_mock.cpp).
 //
+// Fault reset (parameter fault_reset, needs a reset_fault command interface per joint,
+// which the ethercat CiA402 plugin turns into a 0x6040 fault-reset bit on a 0 -> 1 edge):
+// a message on ~/reset_faults (std_msgs/Empty) pulses reset_fault for kResetPulseCycles
+// on every joint whose 0x6041 shows FAULT, and only those (the plugin latches a reset
+// request until the next fault, so a healthy drive must never get one). With the
+// plugin's auto_state_transitions the drive then walks back to OPERATION_ENABLED and
+// the controller holds it where it is (see drive_feedback). `arm guard` (started by
+// arm01.launch.py) sends it and then moves the arm to rest.
+//
 // CSP re-entry (always): the target eases in from the actual position over
 // blend_s (arm::ease_in) before the max_velocity rate limit, so a drive that
 // differentiates 0x607A for velocity feedforward sees no velocity step.
@@ -101,6 +135,7 @@
 #include "realtime_tools/realtime_buffer.hpp"
 #include "realtime_tools/realtime_publisher.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
+#include "std_msgs/msg/empty.hpp"
 #include "std_msgs/msg/float64_multi_array.hpp"
 #include "wisco_ethercat_ros2_hw/arm_law.hpp"
 
@@ -114,10 +149,17 @@ constexpr size_t kCommandBlocks = 6;
 constexpr size_t kPayloadBlock = 4;   // optional [kg, x, y, z] after the per-joint blocks
 constexpr size_t kStateHeader = 5;
 constexpr size_t kStateBlocks = 5;
+// after q_target, status word and mode display: what the cycle sent each drive
+// (MIT kp, MIT kd, 0x607A, 0x6071, 0x6072 cap in Nm, 0x60B2 offset in Nm)
+constexpr size_t kSentBlocks = 6;
 
 // Smallest 0x6072 the controller writes, as a fraction of the joint's
 // configured max torque (0x6072 = 0 means the stall-current limit).
 constexpr double kMinTorqueCapFraction = 0.01;
+// ~/reset_faults: how long reset_fault stays 1 (control cycles)
+constexpr int kResetPulseCycles = 25;
+// CSP backstop give-way: the measured torque must be at least this x the cap
+constexpr double kYieldCapFraction = 0.8;
 
 class ArmController : public controller_interface::ControllerInterface
 {
@@ -141,7 +183,8 @@ private:
     int64_t received_ns = 0;
     bool has_payload = false;          // the optional payload block was sent
     double payload[kPayloadBlock] = {0.0, 0.0, 0.0, 0.0};
-    // ~/joint_position: law.q = q_base + qd * age (capped at watchdog_s), set in RT
+    // ~/joint_position, and ~/command with a nonzero qd: law.q = q_base + qd * age
+    // (capped at watchdog_s), set in RT
     bool extrapolate = false;
     std::vector<double> q_base;
   };
@@ -193,6 +236,16 @@ private:
   std::unique_ptr<realtime_tools::RealtimePublisher<std_msgs::msg::Float64MultiArray>> rt_state_;
 
   std::vector<Ref> cmd_pos_, cmd_eff_, cmd_mode_, cmd_max_;
+  // fault reset (parameter fault_reset): reset_fault per joint, requested on ~/reset_faults
+  bool fault_reset_ = false;
+  std::vector<Ref> cmd_reset_;
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr reset_sub_;
+  std::atomic<uint32_t> reset_requests_{0};
+  uint32_t reset_seen_ = 0;           // RT thread only
+  int reset_cycles_left_ = 0;
+  std::vector<bool> reset_joint_;
+  // mit (parameter): 0x60FF, 0x2000, 0x2001 of the MIT RxPDO 0x1601
+  std::vector<Ref> cmd_vel_, cmd_kp_, cmd_kd_;
   std::vector<bool> torque_offset_enabled_;
   std::vector<hardware_interface::LoanedCommandInterface *> cmd_off_;
   // 0x60B1 velocity offset (CSP feedforward), on the joints with torque_offset
@@ -221,6 +274,21 @@ private:
   // (0x6072) and writes the command's torque clamp there, so the drive's CSP
   // loop cannot exceed it. Needs 0x6072 mapped as a command interface.
   bool write_max_torque_ = false;
+  // mit (parameter, default false): Mode T runs in the drive's MIT mode (5) instead of
+  // CST, the PD in the drive (see the header comment). Excludes write_max_torque.
+  bool mit_ = false;
+  std::vector<double> mit_since_;   // per joint: s since the PD went to the drive
+  // CSP contact backstop (parameter csp_torque_margin, Nm per joint, empty = off):
+  // in Mode P with no clamp in the command, 0x6072 = |feedforward| + margin (never
+  // above max_torque). Needs a gravity model. Without write_max_torque it only
+  // detects and yields (nothing caps the drive).
+  std::vector<double> csp_margin_;
+  bool csp_backstop_ = false;
+  // give way: a backstopped joint pushed > csp_yield_rad off its target takes the
+  // target with it, then the target walks back at csp_recover_speed (rad/s)
+  double csp_yield_rad_ = 0.05;
+  double csp_recover_speed_ = 0.5;
+  std::vector<bool> recovering_;
   bool payload_ok_ = false;                         // payload_frame found in the model
   double payload_[kPayloadBlock] = {0.0, 0.0, 0.0, 0.0};   // applied now (RT thread only)
 

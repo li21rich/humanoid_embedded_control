@@ -3,7 +3,7 @@ version: 16
 arm_serial: arm01
 date: '2026-11-24'
 git_sha: 29f270a
-joint_config_hash: 4342da79a99a7532
+joint_config_hash: 2469dc162b61d758
 stage: gravity
 zero_offsets_rad:
   shoulder_pitch: -0.4208154029500403
