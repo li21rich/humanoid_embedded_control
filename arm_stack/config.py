@@ -262,7 +262,8 @@ def empty_calibration(arm: ArmConfig) -> Dict[str, Any]:
         'soft_limits_rad': {n: [None, None] for n in names},
         'kt_output_nm_per_a': {n: None for n in names},
         'link_inertials': {},
-        'friction': {n: {'coulomb_nm': None, 'viscous_nm_s_per_rad': None} for n in names},
+        'friction': {n: {'coulomb_nm': None, 'viscous_nm_s_per_rad': None, 'coulomb_per_nm_gravity': None}
+                     for n in names},
         'latency_ms': None,
         'joint_stiffness_nm_per_rad': {n: None for n in names},
         'kinematic_overlay': None,

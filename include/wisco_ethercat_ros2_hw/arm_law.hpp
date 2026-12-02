@@ -81,6 +81,9 @@ struct LawConfig
   std::vector<double> upper;
   std::vector<double> kd_fallback;   // Nm s/rad, watchdog damping
   std::vector<double> coulomb;       // friction model, Nm
+  // Coulomb friction added per Nm of gravity torque the joint carries (gearbox friction
+  // grows with load). Empty or short: 0.
+  std::vector<double> coulomb_per_nm_g;
   std::vector<double> viscous;       // Nm s/rad
   double soft_margin = 0.05;         // rad, sets the soft-limit spring
   double watchdog_s = 0.05;
@@ -116,9 +119,11 @@ struct LawOutput
   std::vector<unsigned char> pd_ok;
 };
 
-inline double friction(const LawConfig & c, size_t i, double v)
+// g_abs: |gravity torque| on joint i (payload included), for the load term
+inline double friction(const LawConfig & c, size_t i, double v, double g_abs = 0.0)
 {
-  return c.coulomb[i] * std::tanh(v / 0.02) + c.viscous[i] * v;
+  const double per_g = i < c.coulomb_per_nm_g.size() ? c.coulomb_per_nm_g[i] : 0.0;
+  return (c.coulomb[i] + per_g * g_abs) * std::tanh(v / 0.02) + c.viscous[i] * v;
 }
 
 inline double or_zero(const std::vector<double> & v, size_t i)
@@ -191,7 +196,7 @@ inline void compute(
     // a target the keep-out moved is held there: no velocity toward the zone
     double qd_d = (q_d != out.tau[i]) ? 0.0 : or_zero(cmd.qd, i);
     const double ff_v = (cmd.mode == kModeP) ? qd_d : qd[i];
-    const double ff = cmd.gravity_ff ? g[i] + cmd.friction_ff_gain * friction(c, i, ff_v) : 0.0;
+    const double ff = cmd.gravity_ff ? g[i] + cmd.friction_ff_gain * friction(c, i, ff_v, std::fabs(g[i])) : 0.0;
     const double tau_ff = or_zero(cmd.tau_ff, i);
 
     qd_d = std::clamp(qd_d, -c.max_velocity[i], c.max_velocity[i]);

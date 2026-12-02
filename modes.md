@@ -42,6 +42,7 @@ CST while running:
 
 - **Mode P (CSP):** stiff. Position target plus gravity feedforward. Used to *go somewhere and stay*.
 - **Mode T (CST):** compliant. τ = Kp(q_d − q) + Kd(qd_d − qd) + g(q) + friction + τ_ff. Used when you want to *push the arm by hand*.
+- **Friction (both modes):** (coulomb + coulomb_per_nm_gravity × |g|) × tanh(v / 0.02) + viscous × v, from the calibration's `friction:` block. v is the target velocity in Mode P and the measured one in Mode T, so a hold gets none. The |g| term (payload included) is the gearbox friction growing with load (2026-11-30).
 - **Mode T with `mit:=true` (MIT, mode 5):** the same law, but the drive runs the
   Kp/Kd part at its own rate. We send q_d, qd_d, Kp, Kd and g + friction + τ_ff.
   Everything that uses Mode T (float, impedance, `~/joint_torque`, the fallback)

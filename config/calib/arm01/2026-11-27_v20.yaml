@@ -3,7 +3,7 @@ version: 20
 arm_serial: arm01
 date: '2026-11-27'
 git_sha: 2d4843c
-joint_config_hash: 370b3e4027466ed4
+joint_config_hash: c4a291eeca82930f
 stage: gravity
 zero_offsets_rad:
   shoulder_pitch: -0.4208154029500403
@@ -86,28 +86,41 @@ link_inertials:
     - 0.024633162144092554
     - 0.1284948330678436
     - 0.020137350695599174
+# coulomb_per_nm_gravity (added by hand 2026-11-30): Coulomb friction added per Nm of gravity
+# torque the joint carries, payload included (gearbox friction grows with load). Fitted
+# from the 5 / 7.5 / 10 lb joint-test torque logs (arm_logs/torques_20261130_212113,
+# _213144, _220603) with coulomb_nm as the unloaded base, friction = mean of lifting and
+# lowering at steady speed, ~85 % of the fit. J3/J5 carry no gravity; J6 too little data.
+# J7 (0.25) rests on two load bins only.
 friction:
   shoulder_pitch:
     coulomb_nm: 0.38936215357808845
     viscous_nm_s_per_rad: 0.5565859170353521
+    coulomb_per_nm_gravity: 0.07
   shoulder_roll:
     coulomb_nm: 0.41158255361192
     viscous_nm_s_per_rad: 0.5386982805277938
+    coulomb_per_nm_gravity: 0.05
   shoulder_yaw:
     coulomb_nm: 0.2658272499350737
     viscous_nm_s_per_rad: 0.0
+    coulomb_per_nm_gravity: 0.0
   elbow:
     coulomb_nm: 0.38862048035219826
     viscous_nm_s_per_rad: 0.0
+    coulomb_per_nm_gravity: 0.06
   forearm_yaw:
     coulomb_nm: 0.26987577141367336
     viscous_nm_s_per_rad: 0.23811483702840025
+    coulomb_per_nm_gravity: 0.0
   wrist_pitch:
     coulomb_nm: 0.3991920527725673
     viscous_nm_s_per_rad: 0.0880111722657641
+    coulomb_per_nm_gravity: 0.0
   wrist_yaw:
     coulomb_nm: 0.358247787934015
     viscous_nm_s_per_rad: 0.0
+    coulomb_per_nm_gravity: 0.25
 latency_ms: null
 joint_stiffness_nm_per_rad: null
 kinematic_overlay: null

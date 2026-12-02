@@ -24,8 +24,8 @@ namespace wisco_ethercat_ros2_hw
 class GravityModel
 {
 public:
-  // Writes the calibration's friction into cfg.coulomb / cfg.viscous (sized to
-  // joints by the caller).
+  // Writes the calibration's friction into cfg.coulomb / cfg.viscous /
+  // cfg.coulomb_per_nm_g (sized to joints by the caller).
   bool build(
     const std::string & urdf_xml, const std::vector<std::string> & joints,
     const std::string & calibration_file, const std::vector<std::string> & mass_links,

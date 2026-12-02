@@ -87,6 +87,10 @@ def run(ctx: StageContext) -> StageResult:
         good = r2 > R2_MIN and fc >= 0
         ok &= good
         out[spec.name] = {'coulomb_nm': float(max(fc, 0.0)), 'viscous_nm_s_per_rad': float(max(fv, 0.0))}
+        # the load term comes from loaded runs, not this unloaded sweep: keep it
+        per_g = ((ctx.calibration.get('friction') or {}).get(spec.name) or {}).get('coulomb_per_nm_gravity')
+        if per_g is not None:
+            out[spec.name]['coulomb_per_nm_gravity'] = per_g
         metrics[spec.name] = {'r2': r2, 'bias_nm': float(bias), 'speeds': vs.tolist(), 'friction': fs.tolist()}
         lines.append('%-15s Fc %.3f Nm, Fv %.3f Nm s/rad, R^2 %.3f, offset %+.3f Nm%s' % (
             spec.name, fc, fv, r2, bias, '' if good else '  <-- FAIL'))

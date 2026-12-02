@@ -119,7 +119,7 @@ class ControlLaw:
         qd_d = np.asarray(cmd.qd if cmd.qd is not None else zeros, float)
         tau_ff = np.asarray(cmd.tau_ff if cmd.tau_ff is not None else zeros, float)
         fgain = getattr(cmd, 'friction_ff_gain', 1.0)
-        ff = (g + fgain * self.model.friction(qd_d if cmd.mode == 'P' else qd)) if cmd.gravity_ff else zeros
+        ff = (g + fgain * self.model.friction(qd_d if cmd.mode == 'P' else qd, g=g)) if cmd.gravity_ff else zeros
 
         # soft limits: never command a target outside them
         limit_hit = bool(np.any(q_d < self.lower) or np.any(q_d > self.upper))

@@ -103,6 +103,10 @@ bool GravityModel::build(
           if (f["viscous_nm_s_per_rad"] && !f["viscous_nm_s_per_rad"].IsNull()) {
             cfg.viscous[i] = f["viscous_nm_s_per_rad"].as<double>();
           }
+          if (f["coulomb_per_nm_gravity"] && !f["coulomb_per_nm_gravity"].IsNull()) {
+            if (cfg.coulomb_per_nm_g.size() < joints.size()) {cfg.coulomb_per_nm_g.resize(joints.size(), 0.0);}
+            cfg.coulomb_per_nm_g[i] = f["coulomb_per_nm_gravity"].as<double>();
+          }
         }
       }
       spring_offset_.assign(joints.size(), 0.0);

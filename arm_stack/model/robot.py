@@ -55,6 +55,7 @@ class ArmModel:
         self.velocity_limit = np.array([self.nominal.velocityLimit[i] for i in self.vidx])
         self.coulomb = np.zeros(len(self.joint_names))
         self.viscous = np.zeros(len(self.joint_names))
+        self.coulomb_per_nm_g = np.zeros(len(self.joint_names))   # Coulomb added per Nm of gravity load
         self.spring_offset = np.zeros(len(self.joint_names))
         self.spring_k = np.zeros(len(self.joint_names))
         # a copy: calibration layers edit self.model and read the nominal values,
@@ -87,6 +88,7 @@ class ArmModel:
         other.data = other.model.createData()
         other.coulomb = self.coulomb.copy()
         other.viscous = self.viscous.copy()
+        other.coulomb_per_nm_g = self.coulomb_per_nm_g.copy()
         other.spring_offset = self.spring_offset.copy()
         other.spring_k = self.spring_k.copy()
         return other
@@ -120,6 +122,7 @@ class ArmModel:
             f = friction.get(n) or {}
             self.coulomb[i] = f.get('coulomb_nm') or 0.0
             self.viscous[i] = f.get('viscous_nm_s_per_rad') or 0.0
+            self.coulomb_per_nm_g[i] = f.get('coulomb_per_nm_gravity') or 0.0
 
     def apply_overlay(self, overlay: Optional[Dict]):
         """overlay: {joint: {'dxyz': [3], 'drot': [3] (rotation vector)}} on joint placements."""
@@ -225,9 +228,12 @@ class ArmModel:
     def rnea(self, q, qd, qdd) -> np.ndarray:
         return self._from_v(pin.rnea(self.model, self.data, self._q(q), self._v(qd), self._v(qdd)))
 
-    def friction(self, qd: Sequence[float], eps: float = 0.02) -> np.ndarray:
+    def friction(self, qd: Sequence[float], eps: float = 0.02, g=None) -> np.ndarray:
+        """Coulomb + viscous; g (gravity torque, payload included) adds the load term
+        coulomb_per_nm_g * |g| to the Coulomb level (gearbox friction grows with load)."""
         qd = np.asarray(qd, float)
-        return self.coulomb * np.tanh(qd / eps) + self.viscous * qd
+        fc = self.coulomb if g is None else self.coulomb + self.coulomb_per_nm_g * np.abs(np.asarray(g, float))
+        return fc * np.tanh(qd / eps) + self.viscous * qd
 
     def aba(self, q, qd, tau) -> np.ndarray:
         return self._from_v(pin.aba(self.model, self.data, self._q(q), self._v(qd), self._v(tau)))

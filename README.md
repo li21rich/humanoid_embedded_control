@@ -536,10 +536,15 @@ high kp. So:
 
 Known gaps (2026-11-30, 10 lb on the rod):
 
-- The MIT torque cap is a fixed SDO 0x6072 (J6/J7 3.0 Nm). J7 needed 7.9 Nm in CSP.
-- The friction model was fitted unloaded (J7 0.36 Nm). Under 4.5 kg, J7's friction is
-  about 1.5 Nm, so the model needs a term that grows with the load.
-- `float_friction_gain` is used only by `arm float`.
+- In MIT the torque cap is a fixed SDO 0x6072 from `max_torque_permille` (0x1601 has no
+  0x6072), not the per-cycle `rt_max_torque_nm` clamp that CSP gets. For the load test it is
+  set to the same 90 % of peak on arm01 (J1/J2 54, J3-J5 30.6, J6/J7 9 Nm; was 14.4 / 12 /
+  18 / 3.0), so a loaded MIT run isn't capped below what J7 needed (7.9 Nm with 10 lb). In
+  MIT it is the only drive-side cap, so restore it with the RT clamps. Keep it under 3000 per mille.
+- Friction grows with load. The shared model now adds `coulomb_per_nm_gravity` x |gravity
+  torque| to each joint's Coulomb level (calibration `friction:` block, from the 5-10 lb
+  logs). `arm float` and `arm impedance` still send their own friction (`float_friction_gain`
+  x the unloaded Coulomb, no load term) instead of using it.
 
 ## Arm stack (arm01, the 7-DOF test arm)
 

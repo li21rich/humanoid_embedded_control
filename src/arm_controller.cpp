@@ -145,6 +145,7 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
   }
   cfg_.coulomb.assign(n, 0.0);
   cfg_.viscous.assign(n, 0.0);
+  cfg_.coulomb_per_nm_g.assign(n, 0.0);
   cfg_.watchdog_s = node->get_parameter("watchdog_s").as_double();
   cfg_.soft_margin = node->get_parameter("soft_margin").as_double();
   blend_s_ = node->get_parameter("blend_s").as_double();
