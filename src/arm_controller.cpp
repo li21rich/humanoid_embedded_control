@@ -57,6 +57,9 @@ controller_interface::CallbackReturn ArmController::on_init()
     auto_declare<double>("velocity_ff_gain", 1.0);
     auto_declare<double>("velocity_ff_tau_s", 0.02);
     auto_declare<std::vector<double>>("coulomb_ff_nm", std::vector<double>{});
+    auto_declare<std::vector<double>>("breakaway_nm", std::vector<double>{});
+    auto_declare<std::vector<double>>("edge_friction_start_rad", std::vector<double>{});
+    auto_declare<std::vector<double>>("edge_friction_nm_per_rad", std::vector<double>{});
     auto_declare<std::string>("calibration_file", "");
     auto_declare<std::string>("robot_description", "");
     auto_declare<std::vector<std::string>>("link_mass_names", std::vector<std::string>{});
@@ -103,6 +106,28 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
   kd_cfg_ = node->get_parameter("kd").as_double_array();
   if (kp_cfg_.size() != n) {kp_cfg_.assign(n, 0.0);}
   if (kd_cfg_.size() != n) {kd_cfg_ = cfg_.kd_fallback;}
+  breakaway_ = node->get_parameter("breakaway_nm").as_double_array();
+  if (breakaway_.empty()) {breakaway_.assign(n, 0.0);}
+  if (breakaway_.size() != n || std::any_of(breakaway_.begin(), breakaway_.end(),
+      [](double v) {return !std::isfinite(v) || v < 0.0 || v > 2.0;}))
+  {
+    RCLCPP_ERROR(logger, "'breakaway_nm' needs %zu entries in [0, 2] Nm", n);
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  edge_start_ = node->get_parameter("edge_friction_start_rad").as_double_array();
+  edge_k_ = node->get_parameter("edge_friction_nm_per_rad").as_double_array();
+  if (edge_start_.empty()) {edge_start_.assign(n, 0.0);}
+  if (edge_k_.empty()) {edge_k_.assign(n, 0.0);}
+  if (edge_start_.size() != n || edge_k_.size() != n ||
+    std::any_of(edge_start_.begin(), edge_start_.end(),
+      [](double v) {return !std::isfinite(v) || v < 0.0 || v > 2 * M_PI;}) ||
+    std::any_of(edge_k_.begin(), edge_k_.end(),
+      [](double v) {return !std::isfinite(v) || v < 0.0 || v > 2.0;}))
+  {
+    RCLCPP_ERROR(logger, "'edge_friction_start_rad' / 'edge_friction_nm_per_rad' need %zu entries "
+      "in [0, 2 pi] rad / [0, 2] Nm/rad", n);
+    return controller_interface::CallbackReturn::ERROR;
+  }
   for (size_t i = 0; i < n; ++i) {
     if (!(cfg_.max_torque[i] > 0) || !(cfg_.max_velocity[i] > 0) || !(cfg_.lower[i] < cfg_.upper[i])) {
       RCLCPP_ERROR(logger, "bad limits for joint '%s'", joints_[i].c_str());
@@ -199,6 +224,15 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
       });
   }
   mit_ = node->get_parameter("mit").as_bool();
+  if (mit_ && (hold_only_ || position_only_ || !gravity_enabled_)) {
+    RCLCPP_ERROR(logger, "An MIT session needs a full calibration with a gravity model "
+      "(relative references and position-only calibrations run in a CSP session)");
+    return controller_interface::CallbackReturn::ERROR;
+  }
+  if (!mit_) {
+    // CSP session: there is no CST, so every fallback is a CSP hold
+    hold_on_startup_ = hold_on_timeout_ = true;
+  }
   csp_margin_ = node->get_parameter("csp_torque_margin").as_double_array();
   if (!csp_margin_.empty()) {
     if (csp_margin_.size() != n || !std::all_of(csp_margin_.begin(), csp_margin_.end(),
@@ -224,6 +258,8 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
   csp_backstop_ = !csp_margin_.empty() && (gravity_enabled_ || local_gravity_enabled_);
   if (!csp_margin_.empty() && !csp_backstop_) {
     RCLCPP_WARN(logger, "csp_torque_margin set but the CSP backstop is off (no gravity model)");
+  } else if (csp_backstop_ && mit_) {
+    RCLCPP_INFO(logger, "Contact margin: the MIT spring pushes at most csp_torque_margin past the feedforward");
   } else if (csp_backstop_ && !write_max_torque_) {
     RCLCPP_INFO(logger, "CSP backstop: detect and yield only (0x6072 not written)");
   }
@@ -298,8 +334,8 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
       RCLCPP_ERROR(logger, "'mit' and 'write_max_torque' exclude each other: the MIT RxPDO has no 0x6072");
       return controller_interface::CallbackReturn::ERROR;
     }
-    RCLCPP_INFO(logger, "Mode T in the drive MIT mode (5): PD in the drive%s",
-      drive_feedback_ ? "" : "; no drive feedback, so the PD stays here (kp = kd = 0 sent)");
+    RCLCPP_INFO(logger, "MIT session: the law's PD runs in the drive (mode 5)%s",
+      drive_feedback_ ? "" : "; no drive feedback, so every drive counts as enabled and in mode 5");
   }
   mit_since_.assign(n, 0.0);
 
@@ -326,6 +362,7 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
   }
 
   q_.assign(n, 0.0);
+  mit_q_.assign(n, 0.0);
   q_hold_.assign(n, 0.0);
   qd_.assign(n, 0.0);
   tau_meas_.assign(n, 0.0);
@@ -361,9 +398,10 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
       const int flags = std::isfinite(d[1]) ? static_cast<int>(d[1]) : 1;
       c->law.gravity_ff = flags & 1;
       c->law.ignore_soft_limits = flags & 2;
-      if (position_only_ && c->law.mode != arm::kModeP) {
+      if (!mit_ && c->law.mode != arm::kModeP) {
         RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
-          "Relative calibration only permits bounded position commands");
+          "Ignoring a Mode T command: this is a CSP session (launch with mit:=true for "
+          "impedance, float and torque commands)");
         return;
       }
       if (position_only_) {c->law.ignore_soft_limits = false;}
@@ -429,9 +467,9 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
     "~/joint_torque", rclcpp::SystemDefaultsQoS(),
     [this, n](const sensor_msgs::msg::JointState::SharedPtr msg) {
       const auto log = get_node()->get_logger();
-      if (hold_only_ || position_only_) {
+      if (!mit_) {
         RCLCPP_WARN_THROTTLE(log, *get_node()->get_clock(), 2000,
-          "Ignoring joint_torque: this calibration only permits position commands");
+          "Ignoring joint_torque: this is a CSP session (launch with mit:=true)");
         return;
       }
       auto c = std::make_shared<Command>();
@@ -516,8 +554,9 @@ controller_interface::CallbackReturn ArmController::on_configure(const rclcpp_li
     state_pub_);
   rt_state_->msg_.data.assign(kStateHeader + (kStateBlocks + 2 + kSentBlocks) * n, 0.0);
 
-  RCLCPP_INFO(logger, "%zu joints, watchdog %.0f ms; Mode P (CSP) / Mode T (CST)%s", n,
-    cfg_.watchdog_s * 1e3, drive_feedback_ ? "; drive feedback (0x6041, 0x6061)" : "");
+  RCLCPP_INFO(logger, "%zu joints, watchdog %.0f ms; %s session%s", n,
+    cfg_.watchdog_s * 1e3, mit_ ? "MIT (mode 5, every command and hold)" : "CSP (mode 8)",
+    drive_feedback_ ? "; drive feedback (0x6041, 0x6061)" : "");
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -769,6 +808,134 @@ void ArmController::goto_plan_segment(const Goto & g)
   }
 }
 
+// MIT session: every joint runs the one law in the drive,
+//   tau = kp (q* - q) + kd (qd* - qd) + ff,  ff = gravity(q, payload) + friction(qd*) + tau_ff,
+// for every source of targets (~/command, ~/goto, ~/joint_position, ~/joint_torque) and
+// for the hold. No mode ever changes after the handoff to 5.
+void ArmController::update_mit(const arm::LawCommand * law, bool all_enabled, double dt)
+{
+  const size_t n = joints_.size();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  // live: a fresh command with every drive enabled (a Mode P command needs every q)
+  bool live = law && all_enabled && law->present && law->age_s <= cfg_.watchdog_s;
+  if (live && law->mode == arm::kModeP) {
+    for (size_t i = 0; i < n; ++i) {
+      if (i >= law->q.size() || !std::isfinite(law->q[i])) {live = false;}
+    }
+  }
+  const bool hold = !live;
+  // the hold keeps the last target sent: no step when a stream stops or goes late
+  if (hold && !holding_) {q_hold_ = q_target_prev_;}
+  holding_ = hold;
+  out_.mode = arm::kModeT;
+  out_.fallback = hold;
+  out_.limit_hit = false;
+  out_.clamped = false;
+
+  // 1. targets inside the soft limits (unless the command ignores them), then the keep-outs
+  for (size_t i = 0; i < n; ++i) {
+    if (!enabled_[i]) {q_hold_[i] = q_[i];}   // re-enabling holds it where it is
+    double q_d = hold ? q_hold_[i] : (i < law->q.size() ? law->q[i] : nan);
+    const bool has_q = std::isfinite(q_d);
+    if (!has_q) {q_d = q_[i];}   // no target on this joint: pure torque (kp = 0 below)
+    if (has_q && (q_d < cfg_.lower[i] || q_d > cfg_.upper[i])) {
+      out_.limit_hit = true;
+      if (hold || !law->ignore_soft_limits) {q_d = std::clamp(q_d, cfg_.lower[i], cfg_.upper[i]);}
+    }
+    mit_q_[i] = q_d;
+  }
+  if (arm::apply_keep_out(cfg_.keep_out, q_, mit_q_)) {out_.limit_hit = true;}
+
+  for (size_t i = 0; i < n; ++i) {
+    const bool has_q = hold || (i < law->q.size() && std::isfinite(law->q[i]));
+    double kp = hold ? kp_cfg_[i] :
+      !has_q ? 0.0 : (i < law->kp.size() && std::isfinite(law->kp[i]) ? law->kp[i] : kp_cfg_[i]);
+    double kd = hold ? kd_cfg_[i] :
+      (i < law->kd.size() && std::isfinite(law->kd[i]) ? law->kd[i] : (has_q ? kd_cfg_[i] : 0.0));
+    kp = std::max(kp, 0.0);
+    kd = std::max(kd, 0.0);
+    double qd_d = hold ? 0.0 : arm::or_zero(law->qd, i);
+    // a target a limit or keep-out moved is held there: no velocity toward it
+    if (!hold && has_q && mit_q_[i] != law->q[i]) {qd_d = 0.0;}
+    qd_d = std::clamp(qd_d, -cfg_.max_velocity[i], cfg_.max_velocity[i]);
+
+    // 2. the target never jumps: rate-limited at max_velocity from the last one sent.
+    // Without a spring (kp = 0: float, pure torque) it follows the joint, so a later
+    // spring starts where the joint is.
+    double target = kp > 0.0 ?
+      arm::rate_limit(q_target_prev_[i], mit_q_[i], cfg_.max_velocity[i] * dt) : q_[i];
+
+    // 3. feedforward, and the torque budget for the spring
+    const bool gff = hold || law->gravity_ff;
+    const double fgain = hold ? 0.0 : law->friction_ff_gain;
+    double ff = (gff ? g_[i] : 0.0) + fgain * arm::friction(cfg_, i, qd_d, std::fabs(g_[i])) +
+      (hold ? 0.0 : arm::or_zero(law->tau_ff, i));
+    // breakaway: the joint sits behind a target that moves (static > Coulomb friction)
+    if (!hold && has_q && kp > 0.0 && breakaway_[i] > 0.0 && qd_d != 0.0) {
+      const double lead = (target - q_[i]) * (qd_d > 0.0 ? 1.0 : -1.0);
+      const double ramp = std::clamp(lead / kBreakawayErrRad, 0.0, 1.0);
+      const double slow = std::max(0.0, 1.0 - std::fabs(qd_[i]) /
+          std::max(std::fabs(qd_d), kBreakawayMinSpeed));
+      ff += fgain * breakaway_[i] * std::tanh(qd_d / 0.02) * ramp * slow;
+    }
+    // range-end friction: Coulomb that rises toward the ends of the joint's travel (cable
+    // twist on arm01 J5: 0.26 Nm within +-45 deg, ~1 Nm at +-82). Capped at 1 Nm.
+    if (!hold && has_q && edge_k_[i] > 0.0 && qd_d != 0.0) {
+      const double over = std::max(0.0, std::fabs(q_[i]) - edge_start_[i]);
+      ff += fgain * std::min(edge_k_[i] * over, 1.0) * std::tanh(qd_d / 0.02);
+    }
+    double lim = cfg_.max_torque[i];
+    const bool cmd_clamp = !hold && i < law->torque_clamp.size() && std::isfinite(law->torque_clamp[i]);
+    if (cmd_clamp) {lim = std::min(lim, std::fabs(law->torque_clamp[i]));}
+    if (std::fabs(ff) > lim) {
+      ff = std::clamp(ff, -lim, lim);
+      out_.clamped = true;
+    }
+    double budget = cfg_.max_torque[i];
+    if (cmd_clamp) {
+      budget = std::max(lim - std::fabs(ff), kMitMinBudgetFraction * lim);
+    } else if (csp_backstop_) {
+      budget = std::min(budget, csp_margin_[i]);   // contact margin over the feedforward
+    }
+    if (kp > 0.0) {
+      // a blocked joint pushes with at most the budget; its target gives way
+      const double e = budget / kp;
+      target = std::clamp(target, q_[i] - e, q_[i] + e);
+    }
+    // over the velocity limit (falling, thrown): damp hard
+    if (std::fabs(qd_[i]) > cfg_.max_velocity[i]) {kd = std::max(kd, 5.0 * cfg_.kd_fallback[i]);}
+
+    // 4. the drive: kp/kd ramp in once it shows mode 5; before that (startup handoff,
+    // or a drive coming back) it keeps the last target with the feedforward on both
+    // 0x6071 and 0x60B2, so it holds whichever mode it runs this cycle
+    const bool shown = !drive_feedback_ || st_mode_[i].get().get_value() == arm::kMit;
+    double a = 0.0;
+    if (!enabled_[i]) {
+      mit_since_[i] = 0.0;
+      target = q_[i];
+    } else if (!shown) {
+      mit_since_[i] = 0.0;
+      target = q_target_prev_[i];
+    } else {
+      a = std::min(mit_since_[i] / kMitRampS, 1.0);
+      mit_since_[i] += dt;
+    }
+    cmd_mode_[i].get().set_value(static_cast<double>(arm::kMit));
+    cmd_pos_[i].get().set_value(target);
+    cmd_vel_[i].get().set_value(a > 0.0 ? qd_d : 0.0);
+    cmd_kp_[i].get().set_value(a * kp);
+    cmd_kd_[i].get().set_value(a * kd);
+    cmd_eff_[i].get().set_value(ff);
+    if (cmd_off_[i]) {cmd_off_[i]->set_value(shown && enabled_[i] ? 0.0 : ff);}
+    if (cmd_voff_[i]) {cmd_voff_[i]->set_value(0.0);}
+    q_target_prev_[i] = target;
+    out_.q_target[i] = target;
+    // what the drive is asked for this cycle (its MIT law), for ~/state
+    out_.tau[i] = std::clamp(ff + a * (kp * (target - q_[i]) + kd * (qd_d - qd_[i])),
+        -cfg_.max_torque[i], cfg_.max_torque[i]);
+  }
+}
+
 controller_interface::return_type ArmController::update(
   const rclcpp::Time & time, const rclcpp::Duration & period)
 {
@@ -866,8 +1033,11 @@ controller_interface::return_type ArmController::update(
         double dist = 0.0;
         for (size_t i = 0; i < n; ++i) {
           // from the last CSP target (continuous), or the actual angle out of Mode T
+          // MIT: from the last target sent (holds included), so the path starts where
+          // the spring was pulling
           goto_q0_[i] = last_mode_ == arm::kModeP && !holding_ ? q_target_prev_[i] : q_[i];
           if (holding_) {goto_q0_[i] = q_hold_[i];}
+          if (mit_) {goto_q0_[i] = q_target_prev_[i];}
           dist = std::max(dist, std::fabs(go->q[i] - goto_q0_[i]));
         }
         goto_T0_ = std::max(0.5, 1.875 * dist / go->speed[0]);
@@ -890,6 +1060,9 @@ controller_interface::return_type ArmController::update(
       law = &goto_law_;
     }
   }
+  if (mit_) {
+    update_mit(law, all_enabled, dt);
+  } else {
   arm::compute(cfg_, law && all_enabled ? *law : kNone, q_, qd_, g_, out_);
   const bool hold = out_.fallback && (hold_on_timeout_ || (hold_on_startup_ && !cmd));
   if (hold) {
@@ -923,14 +1096,14 @@ controller_interface::return_type ArmController::update(
     last_mode_ = out_.mode;
   }
   for (size_t i = 0; i < n; ++i) {
+    // CSP session: always Mode P (the fallback is forced to a CSP hold); kCst stays only
+    // as the request a non-hold fallback would make, which on_configure rules out
     const bool mode_p = out_.mode == arm::kModeP;
-    const int requested = mode_p ? arm::kCsp : (mit_ ? arm::kMit : arm::kCst);
+    const int requested = mode_p ? arm::kCsp : arm::kCst;
     bool pending = false;   // drive has not confirmed the requested mode yet
-    bool mit_shown = false;
     if (drive_feedback_) {
       const double shown = st_mode_[i].get().get_value();
       pending = (shown == arm::kCsp || shown == arm::kCst || shown == arm::kMit) && shown != requested;
-      mit_shown = shown == arm::kMit;
     }
     if (!enabled_[i] || (mode_p && pending)) {
       // Not following a CSP target yet (disabled, or the master still sends
@@ -1020,28 +1193,6 @@ controller_interface::return_type ArmController::update(
       tau = arm::blend(tau_switch_[i], out_.tau[i], since_switch_, blend_s_);
       out_.tau[i] = tau;
     }
-    // MIT: once the drive shows mode 5, the PD moves into it, crossfaded over blend_s
-    // (gains ramp up while the PD share leaves 0x6071). Until then, and on a cycle the
-    // law changed the PD sum (a wall, the velocity damping, a clamp), kp = kd = 0 and
-    // 0x6071 carries the whole torque: CST in mode 5.
-    double mit_kp = 0.0, mit_kd = 0.0, mit_v = 0.0;
-    if (mit_) {
-      const bool delegate = !mode_p && !pending && mit_shown && enabled_[i] && out_.pd_ok[i];
-      if (delegate) {
-        const double a = blend_s_ > 0.0 ? std::min(mit_since_[i] / blend_s_, 1.0) : 1.0;
-        mit_since_[i] += dt;
-        mit_kp = a * out_.pd_kp[i];
-        mit_kd = a * out_.pd_kd[i];
-        mit_v = out_.pd_qd[i];
-        target = out_.pd_q[i];
-        tau = (1.0 - a) * tau + a * out_.pd_ff[i];
-      } else {
-        mit_since_[i] = 0.0;
-      }
-      cmd_vel_[i].get().set_value(mit_v);
-      cmd_kp_[i].get().set_value(mit_kp);
-      cmd_kd_[i].get().set_value(mit_kd);
-    }
     // Torque channel: 0x60B2 offset in CSP, 0x6071 target in CST. While a
     // switch is pending, both, so the torque is applied whichever mode the
     // drive runs this cycle (CSP ignores 0x6071; the RMD-X ignores 0x60B2 in CST).
@@ -1082,6 +1233,7 @@ controller_interface::return_type ArmController::update(
       cmd_off_[i]->set_value(0.0);
     }
   }
+  }   // CSP session
 
   if (rt_state_ && rt_state_->trylock()) {
     auto & d = rt_state_->msg_.data;
@@ -1095,7 +1247,8 @@ controller_interface::return_type ArmController::update(
       d[kStateHeader + n + i] = qd_[i];
       d[kStateHeader + 2 * n + i] = tau_meas_[i];
       d[kStateHeader + 3 * n + i] = out_.tau[i];
-      d[kStateHeader + 4 * n + i] = out_.mode == arm::kModeP ? q_target_prev_[i] : q_[i];
+      // the target sent: the CSP target, or the MIT q* (both live in q_target_prev_)
+      d[kStateHeader + 4 * n + i] = q_target_prev_[i];
       d[kStateHeader + 5 * n + i] = drive_feedback_ ? st_status_[i].get().get_value() :
         std::numeric_limits<double>::quiet_NaN();
       d[kStateHeader + 6 * n + i] = drive_feedback_ ? st_mode_[i].get().get_value() :

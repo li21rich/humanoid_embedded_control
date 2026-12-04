@@ -72,6 +72,15 @@ def jog_targets(model, keep_out, base, j, amp, slide=False, side='both'):
     for t in sides:
         q = base.copy()
         q[j] = t
+        if not clear_of_keep_out(keep_out, q, margin=0.0):
+            # shorten the side to the keep-out edge (less 1 deg) instead of dropping it
+            near, far = base[j], t
+            for _ in range(30):
+                mid = 0.5 * (near + far)
+                q[j] = mid
+                near, far = (mid, far) if clear_of_keep_out(keep_out, q, margin=0.0) else (near, mid)
+            t = near - np.sign(t - base[j]) * DEG if abs(near - base[j]) > DEG else base[j]
+            q[j] = t
         if abs(t - base[j]) > 0.2 * DEG and clear_of_keep_out(keep_out, q, margin=0.0):
             out.append(q)
     if out:
@@ -80,14 +89,14 @@ def jog_targets(model, keep_out, base, j, amp, slide=False, side='both'):
 
 
 def test_joint(client, model, keep_out, j, amp, speed, slide=False, track_trip=TRACK_TRIP_DEG,
-               others_trip=OTHERS_TRIP_DEG, keep_going=False, side='both'):
+               others_trip=OTHERS_TRIP_DEG, keep_going=False, side='both', trip_clamp=None):
     """Jog joint j; returns (passed, metrics dict, trip reason or None).
     keep_going: a trip is only noted (metrics['notes'], first time each) and the jog goes
     on; it stops only past SAFETY_DEG (tracking or another joint) or the speed trip."""
     base = client.state().q.copy()
     targets = jog_targets(model, keep_out, base, j, amp, slide, side)
     if not targets:
-        return True, {}, 'skipped: no room to move (limits / keep-out)'
+        return None, {}, 'no room to move from this pose (limits / keep-out)'
     vel_trip = 2.0 * speed + VEL_MARGIN
     others = np.arange(len(base)) != j
     trace = Trace()
@@ -176,7 +185,10 @@ def test_joint(client, model, keep_out, j, amp, speed, slide=False, track_trip=T
         if trip:
             break
     if trip:
-        hold_and_average(client, 0.5, q_hold=client.state().q)
+        # hold where it tripped with the RT clamps (trip_clamp), not the procedure ones: a
+        # loaded joint that tripped on its clamp would otherwise keep falling (2026-12-01:
+        # J1 with 5 lb at the 12 Nm procedure clamp fell from 61 to 40 deg after its trip)
+        hold_and_average(client, 0.5, q_hold=client.state().q, torque_clamp=trip_clamp)
     a = trace.arrays()
     m = {}
     if len(a['t']):
@@ -263,9 +275,16 @@ def cli_run(args, arm, model, client, recorder=None) -> int:
                 rows.append((j, None, {}, why))
                 continue
         else:
+            # the verdict is printed when the jog is over: say which joint is moving now
+            print('J%d %-15s jogging...' % (j + 1, names[j]), end='\r', flush=True)
             ok, m, why = test_joint(client, model, arm.keep_out, j, amps[j], speed, slide=bool(frac),
                                     track_trip=track_trip, others_trip=others_trip, keep_going=keep_going,
-                                    side=side)
+                                    side=side,
+                                    trip_clamp=np.array([jt.rt_max_torque_nm for jt in arm.joints], float))
+            if ok is None:   # it never moved: not a pass
+                print('J%d %-15s NOT TESTED (%s)' % (j + 1, names[j], why))
+                rows.append((j, None, {}, why))
+                continue
         rows.append((j, ok, m, why))
         line = 'J%d %-15s %s' % (j + 1, names[j], ('NOTED' if m.get('notes') else 'PASS') if ok else 'TRIP')
         if m:
@@ -283,7 +302,11 @@ def cli_run(args, arm, model, client, recorder=None) -> int:
     tested = [r for r in rows if r[1] is not None]
     passed = bool(tested) and all(r[1] for r in tested) and len(rows) == len(joints)
     noted = [r for r in tested if r[2].get('notes')]
-    print('joint-test %s (%d tested, %d skipped%s)' % ('PASS' if passed else 'NOT PASSED', len(tested),
-                                                      len(rows) - len(tested),
-                                                      ', %d with notes' % len(noted) if noted else ''))
+    untested = [r[0] for r in rows if r[1] is None]
+    print('joint-test %s (%d tested, %d not tested%s%s)' % (
+        'PASS' if passed else 'NOT PASSED', len(tested), len(rows) - len(tested),
+        ': ' + ' '.join('J%d' % (j + 1) for j in untested) if untested else '',
+        ', %d with notes' % len(noted) if noted else ''))
+    if passed and untested:
+        print('  the PASS covers the tested joints only')
     return 0 if passed else 1

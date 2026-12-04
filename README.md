@@ -1,915 +1,654 @@
-# WiscoHumanoids Hardware Interface
+# wisco_ethercat_ros2_hw
 
-Demos:
-https://drive.google.com/file/d/1t2eEQImacynxiRTeHf_oAAU96mAUvgAz/view
-https://drive.google.com/file/d/1zwNxs48vFlNf9jD_jDFN_XyyGplYSpis/view
+Hardware interface and control stack for **arm01**, WiscoHumanoids' 7-DOF test arm: MyActuator RMD-X
+drives on EtherCAT, `ros2_control`, one real-time `ArmController`, the `arm` command line for
+motion, calibration and logging, and a simulated arm that runs the same code without hardware.
 
-This repository contains the physical hardware configuration, PDO mapping, demo scripts, and ROS 2 launch files required to bridge the RK3588's real-time EtherCAT master to the Jetson Thor's high-level AI policy.
+Demos: [1](https://drive.google.com/file/d/1t2eEQImacynxiRTeHf_oAAU96mAUvgAz/view),
+[2](https://drive.google.com/file/d/1zwNxs48vFlNf9jD_jDFN_XyyGplYSpis/view).
+What comes next, phase by phase, is in [ROADMAP.md](ROADMAP.md).
 
-The bench and full-arm launches default to 100 Hz. Check timing and synchronization before raising the rate on the target machine.
+**Status (2026-12-04)**
+- arm01 runs on real hardware from the dev laptop: 7 drives, no gripper (the PLA rod is on the J7
+  flange), 250 Hz, every command in drive MIT mode (mode 5).
+- Newest calibration: v26 (2026-12-01, J2 zero corrected). A launch without `calib_version` loads it.
+- Target: the RK3588 (Orange Pi 5 Plus, PREEMPT_RT) as the real-time EtherCAT master at 1 kHz, with
+  the central computer (laptop now, Jetson later) sending targets over DDS. Not run there yet.
+- `arm node` (one owner and supervisor for the arm) is built and passes its acceptance test against a
+  stand-in controller. **Not yet run on the arm.**
 
-Today it runs the full robotic arm (arm01, 7 DOF) on real EtherCAT hardware.
+**Contents**
 
-`wisco_ethercat_ros2_hw` is the hardware/control base of the arm01 stack. It implements:
-
-- **Full robotic arm bring-up** — `ros2_control` hardware interface + controller plugins (SafeCommandController and ArmController) running on [ICube ethercat_driver_ros2](https://github.com/ICube-Robotics/ethercat_driver_ros2), CiA402 over EtherCAT.
-- **ArmController** — the arm's Mode P / Mode T control loop with a Pinocchio gravity model.
-- **Calibration CLI** — `scripts/arm` (backed by `arm_stack.cli`) supports single-command local autocalibration, passive commissioning, powered bringup checks, torque scaling, gravity fitting, friction and latency, writing versioned `config/calib/arm01/<date>_v<N>.yaml` files.
-- **Simulation** — Pinocchio + numpy arm model so `arm all --sim --quick` runs the whole calibration pipeline without hardware.
-- **Current sensing** — `current_sensor_node` polls ACS758 sensors through a TI ADS7128 I2C ADC and reports amperes per rail.
-- **Estop / safety** — `safety::safe_command` pure functions: command clamping, soft-limit scaling that falls to zero at the joint limits, hold/damp-on-stale-command, and outward-motion damping in effort mode.
-
-The target is the RK3588 as real-time EtherCAT master, with a Jetson Thor sending task-level targets over DDS.
+1. [Quick start](#1-quick-start)
+2. [How it works](#2-how-it-works)
+3. [Launches](#3-launches)
+4. [arm node](#4-arm-node)
+5. [Moving the arm](#5-moving-the-arm)
+6. [Compliant and hand-guided](#6-compliant-and-hand-guided)
+7. [Streaming from another program](#7-streaming-from-another-program)
+8. [Watching without moving](#8-watching-without-moving)
+9. [Calibration](#9-calibration)
+10. [Single-joint bench](#10-single-joint-bench)
+11. [Real-time setup](#11-real-time-setup)
+12. [Hardware facts and assumptions](#12-hardware-facts-and-assumptions)
+13. [Tests and simulation](#13-tests-and-simulation)
+14. [Open items](#14-open-items)
+15. [Which one do I want?](#15-which-one-do-i-want)
+16. [Debugging](#16-debugging)
 
 ---
 
-## Quick start
+## 1. Quick start
 
-Note: In the commands below, `~/Code` is used as a placeholder for the parent directory containing your `wisco_ws` workspace.
+Needs ROS 2 Jazzy, the IgH EtherCAT master, and our fork of `ethercat_driver_ros2` in the same
+workspace (it passes the target position through in mode 5; upstream does not, and MIT then does nothing).
 
 ```bash
-# Source the ROS 2 environment and build from the workspace root (e.g., ~/Code/wisco_ws):
 cd ~/Code/wisco_ws && source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install && source install/setup.bash     # rebuild after C++ changes
 
-colcon build --symlink-install && source ~/Code/wisco_ws/install/setup.bash
-# ^ Build after any changes you make
-
-# Without drives: everything on mock hardware
-ros2 launch wisco_ethercat_ros2_hw test_bench.launch.py use_mock_hardware:=true
-
-# Full arm, mock hardware
-ros2 launch wisco_ethercat_ros2_hw arm01.launch.py use_mock_hardware:=true
-
-# Full arm, real EtherCAT hardware, motor enabling disabled
-# For first-time calibration use arm autocal as described below.
-ros2 launch wisco_ethercat_ros2_hw arm01.launch.py
+ros2 launch wisco_ethercat_ros2_hw arm01.launch.py use_mock_hardware:=true   # no drives
+ros2 launch wisco_ethercat_ros2_hw arm01.launch.py                           # real arm: MIT, motors on, rest, hold
+ros2 launch wisco_ethercat_ros2_hw arm01.launch.py enable_motion:=false      # feedback only, drives disabled
+ros2 launch wisco_ethercat_ros2_hw arm01.launch.py mit:=false                # CSP session: bring-up, stop searches
 ```
 
-Starting will require sudo so the EtherCAT driver can access the raw `/dev/EtherCAT0` network device. To run without sudo:
+In this README `arm ...` is short for `ros2 run wisco_ethercat_ros2_hw arm ...` (or
+`python3 -m arm_stack.cli ...` from the package folder). Every `arm` command takes `--sim` to run on
+the simulated arm instead. With a symlink install, new calibration files and Python changes need no
+rebuild; restart the launch to load a new calibration.
+
+One-time setup so the launch runs without sudo, plus real-time limits for your user:
 
 ```bash
 echo 'KERNEL=="EtherCAT[0-9]*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-ethercat.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
+# /etc/security/limits.conf: rtprio and memlock for your user (see §11)
 ```
 
-It is also recommended to configure `limits.conf` (rtprio and memlock for your user).
+rviz2 is handy for watching the joint states live.
 
-The arm01 launch starts the hardware, `joint_state_broadcaster` and `arm_controller`. Motor enabling defaults to disabled. After commissioning, `enable_motion:=true` enables powered position holding. Bench demos use `demo:=true` with velocity or effort mode.
+---
 
-rviz2 is recommended to visualize the servo state in real-time.
+## 2. How it works
 
-| Argument | Default | Meaning |
+### One control law
+
+Every joint runs one law, computed by the drive in MIT mode (CiA402 mode 5):
+
+```
+tau = kp (q* - q) + kd (qd* - qd) + gravity(q, payload) + friction(qd*, load) + tau_ff
+```
+
+Float, impedance, gotos, holds and rest are not separate modes. They are this law with different
+targets and gains: float is kp = 0, a stiff move is a high kp, a hold is a fixed q*. Everything that
+moves the arm (`arm` commands, IK, teleop, a policy) sends targets into the same `ArmController`.
+
+```
+ policy / teleop / IK                ┐
+ arm goto, rest, joint-test, float … ├─> arm node ─> ArmController ─> drives in mode 5
+                                     ┘   (owner,     (soft limits, keep-outs, rate limit,
+                                          trips,      torque budget, gravity + payload +
+                                          log)        friction feedforward, hold on the last target)
+```
+
+Rules:
+- **One drive mode per launch, nothing switches at runtime.** MIT (`mit:=true`, the default) is the
+  product stack. CSP (`mit:=false`) is kept for bring-up and calibration only.
+- **No per-feature models or knobs.** One gravity/payload model, one friction model, one set of
+  per-joint kp/kd, shared by everything. A setting tuned for one feature either becomes part of the
+  shared law or stays a bring-up tool.
+- **CSP drive gains (0x2002-0x2008) are not a fix.** In MIT the stiffness is our kp/kd. Every drive
+  runs its factory loop gains.
+- **Test features together, under load, in an MIT session.**
+
+### The two sessions
+
+| | MIT session (`mit:=true`, default) | CSP session (`mit:=false`) |
 |---|---|---|
-| `joints_file` | `config/joints.yaml` | Joint table (see below) |
-| `models_file` | `config/actuator_models.yaml` | Per-model numbers |
-| `calibration_file` | latest in `config/calib/arm01/` | Per-joint zero offsets |
-| `enable_motion` | `false` | Arm mode motor enabling. Set `true` after a passive reference or calibration to start powered holding. |
-| `control_mode` | from the joint table | `velocity` (CSV) or `effort` (CST) or `arm` (CSP/CST via ArmController) |
-| `update_rate` | `100` (arm01 and test bench) | Controller manager rate **and** EtherCAT cycle, Hz |
-| `joint_state_rate` | `50` (arm01) / `100` (test bench) | `/joint_states` rate, Hz (capped at `update_rate`) |
-| `command_timeout` | `0.05` (arm01) / `0.1` (test bench) | Seconds without a command before the joints are stopped |
-| `use_mock_hardware` | `false` | Run the drives on `mock_components/GenericSystem` (velocity commands move the joints; effort commands are only echoed to the effort state) |
-| `demo` | `false` | Start `multi_velocity_cmd.py` (velocity) or `multiple_act_command.py` (effort) |
+| For | Everything: the product stack | Bring-up, calibration, stop searches |
+| Drive mode | 5 (PVT/MIT) for the whole session | 8 (CSP) for the whole session |
+| Commands without gains ("Mode P": goto, rest, joint-test, `~/joint_position`) | config `gains` per joint | CSP target, gravity/friction feedforward in 0x60B2, velocity ff in 0x60B1 |
+| Commands with gains ("Mode T": float, impedance, `--mode T`, `~/joint_torque`) | their own kp/kd | Refused (there is no CST any more) |
+| Torque cap | fixed SDO `max_torque_permille` (0x1601 has no 0x6072) | per-cycle 0x6072 |
+| Refused | stop searches (`arm limits`, `--stop-zero`), relative references | |
 
-### Profile-position test
+**MIT handoff, once per launch:** the drives start in CSP by SDO, so an enabled drive holds before the
+controller is active. At activation each drive is asked for mode 5; until it shows 5 (about 140 ms) it
+keeps its last target, then its gains ramp in over 0.1 s.
 
-`pp_test` (and `test_pp_pdos`) link the IgH master and ethercat_driver_ros2 directly, so they are built only where CMake finds both; elsewhere (a dev laptop, CI) the build skips them with a warning and everything else still builds.
+**Gains** (`gains:` per joint in `config/arms/arm01.yaml`, 2026-12-02): J1/J2 kp 60, kd 6; J3/J4 60 / 2;
+J5 100 / 3.3; J6/J7 60 / 2 (Nm/rad, Nm·s/rad, output side). Lower kp left J3–J5 stuck at stroke starts
+(breakaway friction); kd 2 let J1/J2 ring at about 1 Hz with the 5 lb load.
 
-Stop any launch that owns IgH master 0. Run `ethercat slaves` and identify the target by its physical bus position. An isolated drive is at position 0. In the original seven-drive arm order J2 is at position 1 and J3 is at position 2.
+**Friction feedforward:** (coulomb + coulomb_per_nm_gravity × |g|) × tanh(v / 0.02) + viscous × v, from the
+calibration's `friction:` block, with v the target velocity, so a hold gets none. The |g| term is gearbox
+friction growing with load. **Breakaway** (`breakaway_nm` per joint) is pushed only while a joint sits behind
+a moving target, full at 0.15° of lead, off in holds and mid-stroke.
 
-```bash
-source ~/Code/wisco_ws/install/setup.bash
-ethercat slaves
-ros2 run wisco_ethercat_ros2_hw pp_test --position 0
-ros2 run wisco_ethercat_ros2_hw pp_test --position 0 --move
-```
+**Torque budget (MIT):** a command's torque clamp bounds the feedforward and leaves the spring at most
+clamp − |feedforward|. Without a clamp (gotos, streams, the hold) `csp_torque_margin_nm` is the spring's
+budget. q* stays within budget / kp of the joint, so a blocked joint pushes with at most that and its target
+gives way instead of winding up. Targets are rate-limited at `rt_max_vel_rad_s`, so a jump in a stream never
+reaches a drive.
 
-The first command for the drive keeps controlword zero. It compares the live CoE descriptors to the PP configuration, brings the selected drive to OP, reads back SM2 (`0x1601 + 0x1602`) and SM3 (`0x1a00`), and verifies the profile values by SDO while cyclic PDOs run. The configuration matches the [MyActuator 260424 ESI](https://www.myactuator.com/downloads-ethercatesi).
+### Safety, everywhere in the arm
 
-The second drive command repeats those checks, then tests a single **+5° output-encoder step** from the live position at a nominal 2°/s. Keep the load supported and allow clearance in the positive encoder direction. Type `MOVE` when prompted. The test verifies PP mode 1 and caps drive current at 10% of rated current or the existing lower limit. It stages the absolute target before raising controlword bit 4. A pass requires operation enabled, statusword bit 10 and encoder feedback within 0.15° of target for 100 ms. It also prints whether statusword bit 12 acknowledged the setpoint. At exit it requests drive disable and checks the original profile settings and any temporary current-limit change. Run each command in one terminal with the EtherCAT network attached to the IgH host.
+- No command for 50 ms: hold. MIT: the last target, config gains, gravity feedforward. CSP: the current pose with gravity feedforward.
+- A drive leaves OPERATION_ENABLED (fault, quick stop): the whole arm holds; the dropped joint's hold follows it.
+- Soft limits, keep-out zones, velocity and torque clamps are enforced in the RT loop, whatever sent the command. In MIT, targets are clamped inside the soft limits, so past a limit the spring pulls the joint back.
+- Ctrl-C in any `arm` command rests the arm; a second Ctrl-C holds where it is.
+- **Hard pulls against a CSP hold** can trip every drive at once (likely regen on the drive supply): all drop off the bus and the arm goes limp. Restore power, stop the dead launch, relaunch.
+- The bench `SafeCommandController` (velocity, effort, MIT bench modes) rejects stale or NaN commands (velocity 0, or damping only in effort mode), clamps magnitudes, scales motion toward a soft limit down to zero at the limit, and damps outward motion past it. The pure functions are in `include/wisco_ethercat_ros2_hw/safety_logic.hpp`, unit-tested.
 
-Use `ros2 run wisco_ethercat_ros2_hw pp_test --all --move` to test all connected drives in bus order with one confirmation. Each drive starts from its own live position. The powered sequence stops on a failure or interrupt. Mapping-only `--all` checks each position and summarizes any failures at the end.
+### Drive modes used
+
+| Mode | Name | Who computes torque | Used by |
+|---|---|---|---|
+| 5 | PVT / MIT | Drive: kp·Δp + kd·Δv + τ_ff with our q*, qd*, kp, kd, τ_ff | The arm (MIT session), bench `mit` |
+| 8 | CSP | Drive's position loop, our feedforward in 0x60B2 | The arm (CSP session) |
+| 10 | CST | Us, τ in 0x6071 | Bench `effort` only |
+| 9 | CSV | Drive's velocity loop | Bench `velocity`, `bringup_check.py` |
+| 1 | PP | Drive plans a trapezoidal move | `pp_test` only |
+
+### Layers
+
+| Layer | Owns | Language and rate |
+|---|---|---|
+| `ArmController` (`src/arm_controller.cpp`, `include/.../arm_law.hpp`) | the law, gravity (Pinocchio, from `robot_description` plus the calibration) and friction ff, soft limits, keep-outs, rate limit, torque budget, the 50 ms watchdog | C++, ros2_control, 250 Hz |
+| `arm node` (`arm_stack/hw/arm_node.py`) | who commands the arm, trips, fault recovery, the startup rest, the session log | Python, paced thread at 250 Hz |
+| `arm` CLI (`arm_stack/cli.py`) | one command per task; procedures stream through the node | Python, short-lived |
+
+### One joint table
+
+Everything that depends on the wiring is generated at launch:
+
+- **Joint config** (`config/arms/arm01.yaml` for the arm, `config/joints.yaml` for the bench): one row per drive with URDF joint name, `bus_position` (0 = first drive after the master), `model`, `direction` (±1), limits, gains and friction settings, plus `control_mode`.
+- **`config/actuator_models.yaml`**: encoder counts, torque scale, peak and rated torque and speed, bring-up limits, the 0x6072 cap, vendor id and DC sync, per model.
+- **Calibration** (`config/calib/arm01/<date>_v<N>.yaml` for the arm, `config/calibration.yaml` for the bench): zero offsets (joint angle = direction × encoder − offset, folded into the PDO scale factors since the drives have no home-offset object), limits, gravity, friction and validation results.
+
+From these the launch writes, into a temp directory removed on shutdown: one slave config per drive (from `config/drive_pdo_template.yaml`), the hardware manifest the xacro reads for the `ros2_control` block, and the controller parameters. The table is checked first: unknown joints or models, duplicate or non-contiguous bus positions, bad directions and calibration entries for unknown joints stop the launch. URDF joints not in the table run on mock hardware (state only), so `/joint_states` always covers the whole robot. **Adding or moving a drive** is one row, then the bring-up check (§10).
+
+### Package layout
+
+| Path | What |
+|---|---|
+| `src/arm_controller.cpp`, `include/wisco_ethercat_ros2_hw/arm_controller.hpp`, `arm_law.hpp` | The RT arm controller. `~/command` and `~/state` layouts are in the header. |
+| `src/safe_command_controller.cpp`, `safety_logic.hpp` | Bench command controller |
+| `src/current_sensor_node.cpp`, `src/ads7128.hpp` | Current sensor readout (§12) |
+| `src/pp_test*` | Standalone profile-position test (§10) |
+| `launch/arm01.launch.py`, `launch/test_bench.launch.py` | The two launches |
+| `config/arms/` | `arm01.yaml` (the arm), `arm01_show.yaml` (show poses, gripper stops), `bench01.yaml` (single-joint rig) |
+| `config/calib/<arm>/` | Calibration versions, append-only, written by the stages. Never edit by hand. |
+| `config/payloads/<arm>/` | Loads measured by `arm payload` |
+| `urdf/arm01/` | The CAD team's export converted by `tools/cad/import_full_assembly.py` (the ledger at the top lists every frame convention; regenerate, don't hand-edit), `arm01.ros2_control.xacro`, meshes |
+| `arm_stack/` | Python: `calib/` (stages), `control/` (the law in Python, trajectories, float, impedance, goto), `hw/` (`ArmClient` API, `ros_client.py`, `arm_node.py`, `guard.py`), `sim/` (sim arm with injectable errors), `model/` (Pinocchio model, IK), `pace/`, `log/` (MCAP recorder, exports), `cli.py` |
+| `scripts/` | `arm` entry point, bench and telemetry scripts |
+| `tools/` | Offline analysis, CAD import, the disabled Isaac backend |
+| `test/` | gtest, pytest, mock EtherCAT, arm node acceptance (§13) |
 
 ---
 
-## First-time arm01 calibration
+## 3. Launches
 
-### Choose the starting reference
-
-Run `ros2 run wisco_ethercat_ros2_hw arm status` to see the active reference.
-If it reports **relative**, run `ros2 run wisco_ethercat_ros2_hw arm autocal`
-with the arm supported and the launch stopped. Autocal starts cyclic feedback
-and powered holding in the same terminal. For a new arm with no reference, use
-the resting-pose procedure below, or use the registered CAD procedure if you
-have a fixture at the known model pose.
-
-To watch the joints move by hand, stop any arm launch, keep the drives disabled,
-and run the first command below. Ctrl-C releases the bus. The second command
-records labeled poses in a new CSV and takes the first pose as its baseline.
+### arm01
 
 ```bash
-ros2 run wisco_ethercat_ros2_hw arm telemetry --cyclic
-ros2 run wisco_ethercat_ros2_hw arm telemetry --log-angles new_poses.csv
-```
-
-While an arm launch is running (the bus is busy), `arm-angles` shows live joint
-angles in URDF degrees, with J1 also relative to hanging. It only listens to
-`/joint_states` and never touches the bus; with no launch running it stays blank.
-It is a personal script in `~/.local/bin/arm-angles`, not part of this package.
-
-### Record a resting pose (no alignment fixture)
-
-For initial position holding, record the pose the arm is actually resting in.
-This needs no measured angles or particular elbow bend. Leave motor torque
-**disabled**, keep the drive electronics powered, and let the arm settle with
-clearance from the base, tool and cables. Leave `ros2 launch` stopped; if it is
-already running, stop it before taking the reference. Then run:
-
-```bash
-source ~/Code/wisco_ws/install/setup.bash
-ros2 run wisco_ethercat_ros2_hw arm reference
-```
-
-Confirm once with `yes`. The command reads cyclic encoder feedback, checks that all joints
-stay still, prints their counts and saves a versioned YAML under
-`config/calib/arm01/`. Every joint's resting position becomes **0 relative
-degrees**. Configured directions and encoder scales are retained. No motors are
-enabled and the arm is not moved.
-
-To enable position holding afterward:
-
-```bash
-ros2 launch wisco_ethercat_ros2_hw arm01.launch.py enable_motion:=true
-```
-
-The controller holds the actual position it reads at this startup. It does not
-return to the recorded zero, sweep the joints or move to `home_pose_rad`. With a
-relative reference, motion commands are rejected by the controller and CAD
-gravity compensation stays disabled. The drives' position loops provide holding
-torque. Support the arm before Ctrl-C disables motor control.
-
-This is an initial encoder reference, **not a completed motor calibration**.
-Hanging does not establish the CAD angles of all seven joints, particularly the
-twist joints. Physical stops, usable travel and gravity remain unmeasured.
-`/joint_states` contains relative angles, so CAD/RViz poses and tool coordinates
-are not physically registered. CAD-based stages remain blocked. `arm autocal`
-automatically selects the relative procedure below when this reference is saved;
-it does not assume the arm is at the configured CAD home pose.
-
-Save the reference once and reuse it; do not automatically re-zero each startup.
-Check encoder continuity after a power cycle before relying on saved coordinates.
-Re-running `arm reference` explicitly changes the active coordinates and clears
-coordinate-dependent calibration; earlier versions remain in the history.
-`arm status` reports whether the current coordinates are relative or URDF.
-
-### Calibrate from the saved resting reference
-
-Support the arm, stop the arm launch and keep the electronics powered. Then run:
-
-```bash
-ros2 run wisco_ethercat_ros2_hw arm autocal
-```
-
-For a relative reference, this starts a separate local calibration procedure.
-It captures the settled starting encoders with cyclic feedback and motor enabling disabled.
-If a configuration change invalidated a passive-only resting reference, a passing run
-saves the captured pose as the new relative zero.
-It prints the motion envelope and requires `yes` before enabling motors. Every
-joint must have clearance in both directions: it does not search for hard stops.
-The initial relative envelope defaults to +/-10 degrees about the current position.
-Use `--travel-deg` to select a smaller radius down to 0.5 degrees. Existing measured local bounds are never expanded on a repeat run.
-
-After position holding starts, remove external support/load, check that holding
-is steady, stand clear and press Enter. Motors hold the other joints while each
-joint sweeps from center to the negative endpoint, across to the positive endpoint,
-and back at up to 12 degrees/s. At the default radius, the endpoints are −7° and +7°. Twenty-four settled measurements approach
-poses from both directions. An empirical affine model fits holding torque as a
-function of all seven relative angles; separate poses validate the result.
-Failure to track, insufficient encoder motion, excessive approach-dependent
-friction, drive faults, saturation or a failed held-out fit aborts the procedure.
-A failure preserves the previous calibration. A supported arm or contact with a
-stop invalidates gravity measurements; stop instead of letting it push.
-
-A passing run saves the local torque model and the smaller measured range
-(typically +/-7 degrees at the default setting), not full mechanical travel or physical link masses.
-After restarting the launch, the controller permits bounded position commands
-and can apply this local feedforward on drives with torque-offset support.
-All seven arm01 drives now use the 26042402 PDO profile. Torque mode, CAD gravity, payload modeling and CAD calibration
-stages remain blocked. The local model never extrapolates beyond its saved range.
-This is local commissioning, not full-arm gravity-compensated hand guiding.
-
-The command stays in position holding after success or a recoverable failure.
-Support the arm before Ctrl-C. Check drive status after stopping the master.
-On the next relative autocal run, confirming the supported pose authorizes the
-command to disable any enabled drives and verify their status before capture.
-Standalone `arm reference` requires the drives to be disabled before it starts.
-
-### Automatic calibration from a registered CAD pose
-
-The following alternative requires a known physical pose corresponding to the
-model. Do not use an arbitrary hanging pose for this command.
-
-Start with the arm launch stopped. The automatic command manages its own launch.
-In one terminal run
-
-```bash
-source ~/Code/wisco_ws/install/setup.bash
-ros2 run wisco_ethercat_ros2_hw arm autocal
-```
-
-On the first run, place the whole arm once at the reference pose printed by the
-command, using a rest or fixture while the motors are disabled. The printed
-angles come from `home_pose_rad` in the joint table and refer to the URDF joint
-coordinates. Confirm that pose and clearance for the printed motion range by
-entering `yes`. A compatible existing calibration supplies the reference on
-subsequent runs.
-
-After powered holding starts, the command pauses again. Carefully unload and
-remove the reference support, confirm the motors hold the arm steadily, stand
-clear, and press Enter. The reference fixture must be clear of the motion and
-carry no arm weight during gravity measurement.
-
-The command reads all encoder positions, calculates the zero offsets, starts
-powered position holding, checks the joints in turn, and fits and validates a
-local gravity model. The motors hold the remaining joints during the checks.
-Individual joint movements and gravity samples proceed automatically. The
-command monitors real drive status, feedback freshness, tracking, torque
-saturation and the local motion envelope.
-
-The default motion envelope extends at most three degrees each side of the
-starting pose, intersected with the existing configured limits. Command targets
-stay inside an additional margin. `--travel-deg` selects a local envelope between
-0.5 and 10 degrees when that clearance is known. The saved software limits bound
-this local envelope. Mechanical stops, full travel, physical rotation direction,
-encoder scale and torque scale remain unmeasured by this procedure. Configured
-directions and scales, or existing torque calibration, are retained and their
-provenance is recorded in the calibration file. A single reference pose anchors
-zero offsets; absolute physical coordinates require that reference to be correct.
-
-Passing results are saved to `config/calib/arm01/<date>_v<N>.yaml`, including
-reference readings, motion bounds, measured holding torques and validation
-results. The static fit estimates effective mass/center-of-mass combinations;
-individual physical masses can remain ambiguous. Its validation poses come from
-the same few-degree envelope, so the file records it as `local_passed` with the
-fit poses' span, and `passed` (which enables full-arm gravity feedforward on the
-next launch) only when the fit poses span at least 30° on every gravity-loaded
-joint. Run `arm gravity --fit-masses` over the full range for that. A failed run preserves the
-previous calibration. Measurements are limited to the saved local envelope.
-
-After success the command stays running with the arm held in position. Support
-the arm before pressing Ctrl-C to stop motor control. On a failed check it also
-keeps the controller holding while displaying the failure, until Ctrl-C. If a
-drive fault prevents holding, secure the arm and use the physical E-stop as needed.
-
-To operate with the saved model on the next startup, use
-
-```bash
-ros2 launch wisco_ethercat_ros2_hw arm01.launch.py enable_motion:=true
-```
-
-Idle and command-timeout behavior holds position. The saved gravity model is
-available for commanded gravity compensation after this restart. Inspect the
-latest calibration with
-
-```bash
-ros2 run wisco_ethercat_ros2_hw arm status
-```
-
-To exercise the complete automatic sequence without hardware
-
-```bash
-ros2 run wisco_ethercat_ros2_hw arm autocal --sim --quick --fresh
-```
-
-### OpenArm mechanical-stop zeroing
-
-Enactic's [zero-position calibration](https://github.com/enactic/openarm_can/blob/26b266ae90c36ead9f84dcba2d747c4762a94c18/setup/openarm-can-zero-position-calibration)
-starts near a prescribed pose, holds the arm, and approaches selected mechanical
-stops in a sequence specific to the arm. Low velocity and measured torque indicate
-contact. The script repositions the arm, disables the drives and writes motor zeros.
-
-On the arm (no angle gauge needed), stop the arm launch, support the arm roughly
-at `home_pose_rad` (each joint within `--stop-tolerance-deg`, default 10) and run:
-
-```bash
-ros2 run wisco_ethercat_ros2_hw arm autocal --stop-zero
-```
-
-It prints the rough pose and, per joint, the stop it will use (the nearer CAD
-contact angle), then asks for `yes`. It captures the encoders with drives
-disabled, starts powered holding on the rough reference and waits for Enter once
-the support is removed. Each joint with hard stops then creeps (6 deg/s, others
-held, no gravity feedforward) into its stop twice under a 0x6072 clamp of
-modeled gravity plus 12% of peak, capped at 90% of the bring-up clamp. Contact is
-torque above what the joint drew while moving freely. The two contacts must repeat
-within 0.25 deg and lie within the tolerance of the CAD angle; the encoder zero is
-set so the contact reads the CAD angle. Soft limits go 3 deg inside each measured
-stop (the URDF range on the other side). J1 (`hard_stops: false`) is not driven
-into anything and keeps the rough reference: check it with `arm indicator`.
-Nothing is saved unless every joint passes. After `Stop-zero PASS`, support the
-arm, Ctrl-C and relaunch to load the new version.
-
-The contact angles are the CAD export's conditional contacts, not measured stops,
-so a constant offset in `arm indicator` afterwards points at the CAD angle.
-
-Exercise the same idea offline with the EtherCAT arm simulator:
-
-```bash
-ros2 run wisco_ethercat_ros2_hw arm autocal --stop-zero --sim --quick --fresh
-```
-
-J1 starts at 0° and uses its configured range of −90° to +180°. The other
-axes use the CAD export's conditional contact angles. The simulator approaches
-one stop twice per joint and saves encoder offsets after all seven pass.
-The J1 endpoints are configured ranges. Physical stop angles and contact loads
-still need to be measured on the assembled arm.
-
-To check J1 on hardware, support the arm and stop the launch. The command
-disables enabled drives and verifies their status before measurement. It records the starting J1 encoder reading as 0° using cyclic feedback.
-Select lower (−90°) or upper (+180°), then manually seat that stop twice. It reports
-the measured angles and their difference from the configured endpoint.
-
-```bash
-ros2 run wisco_ethercat_ros2_hw arm autocal --verify-stop shoulder_pitch
-```
-
-Ordinary `arm autocal` continues to use the local motion envelope.
-
-### Additional measurements
-
-`arm commission --write-config` remains available for independently measuring
-physical joint directions, encoder scales and larger usable ranges. With the
-arm launch stopped, its prompts collect two known physical angles and selected
-endpoints per joint. `arm kt` uses known test masses to calibrate torque scale.
-`arm limits` performs a powered hard-stop search for an assessed mechanical
-setup. These are separate measurements when the local automatic envelope is
-insufficient for the intended task.
-
-With a powered arm launch running in terminal 1, `arm bringup --soak-s 10` in
-terminal 2 performs individually confirmed small jogs and a holding check.
-The automatic command already runs position checks without those per-joint
-confirmations. Standalone `arm gravity --fit-masses`, `arm friction`, and
-`arm latency` remain available for an established calibrated range. Stop and
-restart the launch after each saved calibration version to load the result.
-New source calibration files are discovered directly under a symlink install,
-so rebuilding between stages is unnecessary.
-
-## Offline model analysis
-
-`tools/ik_benchmark.py` benchmarks IK solvers against sampled model poses.
-`tools/workspace_map.py` estimates reachability and generates workspace plots.
-Their generated reports, JSON, arrays and plots go under ignored `build/analysis/`.
-Rerun them when the model or joint limits change. These outputs describe the
-configured model and do not establish physical joint clearances or calibration.
-
-## System architecture
-
-### RK3588 (Real-Time Control & Hardware Interface)
-
-On the RK3588, the software stack is split into static hardware definitions (this repository) and dynamically loaded mathematical control plugins:
-
-```text
-wisco_ws/src/
-├── ethercat_driver_ros2/          # (add separately, you need to install this for it to work
-│                                   github.com/ICube-Robotics/ethercat_driver_ros2)
-│
-├── wisco_ethercat_ros2_hw/        # <----- (THIS REPO: Hardware configuration)
-│   ├── config/joints.yaml              # joint -> bus position, model, direction
-│   ├── config/actuator_models.yaml     # per-model numbers
-│   ├── config/calibration.yaml         # zero offsets
-│   ├── config/drive_pdo_template.yaml  # PDO map shared by all RMD-X drives
-│   ├── config/rmd_x4_10.yaml           # Hexadecimal PDO maps & gear ratios
-│   ├── config/rmd_x4_36.yaml           # Hexadecimal PDO maps & gear ratios
-│   ├── config/rmd_x6_60.yaml           # Hexadecimal PDO maps & gear ratios
-│   ├── config/rmd_x8_120.yaml          # Hexadecimal PDO maps & gear ratios
-│   ├── config/controllers.yaml         # Dictates which controllers to load
-│   ├── launch/test_bench.launch.py
-│   ├── launch/arm01.launch.py
-│   ├── urdf/test_bench.urdf.xacro      # Physical robot description & slave IDs
-│   ├── urdf/arm01/arm01.urdf           # arm01 CAD export + ros2_control block
-│   ├── src/safe_command_controller.cpp # command controller (pluginlib)
-│   ├── src/arm_controller.cpp          # ArmController Mode P / Mode T loop
-│   ├── src/current_sensor_node.cpp     # ADS7128 + ACS758 current readout
-│   ├── wisco_ethercat_ros2_hw/         # Python: config generation, ROS helpers
-│   └── scripts/                        # demos, bring-up check, URDF check, arm CLI
-│
-└── wisco_controllers/             # (C++ controls stack to be added separately later
-    ├── include/wisco_controllers/    # along with the rest of the humanoid)
-    │   └── wbc_controller.hpp        # Class headers, Eigen matrix declarations
-    └── src/
-        └── wbc_controller.cpp        # The 1kHz QP solver, Pinocchio rigid body dynamics, etc.
-```
-
-ros2_control (controller_manager process, same process as hw_interface):
-
-```text
-ros2_control_node (one RT process)
-├── EthercatDriver (SystemInterface): one CiA402 drive per row of joints.yaml
-│   (14x RMD-X4-10 on the full RK3588 target)
-├── joint_state_broadcaster
-├── SafeCommandController (velocity or effort), later the arm controllers
-└── wbc_controller plugin (future)
-```
-
-State/Command Interfaces (hardware interface exposed by ethercat_driver_ros2, consumed/written by the controller plugin).
-
-### Jetson Thor (High-Level AI. Shown here for context)
-
-```text
-jetson_ws/src/
-└── wisco_policy/
-    ├── wisco_policy/
-    │   └── policy_node.py              # RL locomotion policy / MPC
-    └── launch/
-        └── policy.launch.py
-```
-
-ROS 2 (full) on Jetson Thor:
-- MoveIt 2 / AI pipeline
-- RL locomotion policy / MPC
-- Vision / SLAM
-- Sends high-level targets (50–100 Hz) over DDS
-
-```text
-ROS 2 (full) on Jetson Thor
-├── MoveIt 2 / AI pipeline
-├── RL locomotion policy / MPC
-├── Vision / SLAM
-└── Sends high-level targets (50–100 Hz) over DDS ──┐
-                                                     │
-                                                     v
-                               ROS 2 DDS Network (non-RT link)
-                                                     │
-                                                     v
-                     RK3588: wbc_controller's ROS 2 command surface
-```
-
-Runtime Process Structure on RK3588:
-
-```text
-ROS 2 (minimal) on RK3588
-└── Command surface exposed by wbc_controller (action/topic for
-    Cartesian/task targets) — receives targets from Jetson Thor
-```
-
----
-
-## One joint table
-
-Everything that depends on the wiring is generated at launch from three files:
-
-- **`config/joints.yaml`**: one row per drive: URDF joint name, `bus_position` (its physical place on the ring, 0 = first after the master), `model` and `direction` (±1, so a positive command moves the joint positively about its URDF axis). Optional per-joint overrides: `max_velocity_rad_s`, `max_effort_nm`, `max_torque_permille`, `damping_nm_s_per_rad`, `soft_limits_rad`, `k_stiction`. Also holds `control_mode`.
-- **`config/actuator_models.yaml`**: encoder counts, torque scale, peak torque, speed, bring-up limits and the 0x6072 torque cap per model, plus vendor id and DC sync.
-- **`config/calibration.yaml`**: zero offsets, so joint angle = direction × encoder − offset. The drives have no home-offset object, so the offset is folded into the PDO scale factors.
-
-From these the launch file writes, into a temp directory that is removed on shutdown:
-
-- one slave config per drive (from `config/drive_pdo_template.yaml`) with that drive's scale factors, direction, zero offset, mode of operation and torque cap,
-- the hardware manifest the xacro reads to build the `ros2_control` block (ring order is the table's, in any mix of models), and
-- the controller parameters: joint list, per-joint command limit, position limits from the URDF (or `soft_limits_rad`), damping.
-
-The table is checked before anything starts: unknown joints or models, duplicate or non-contiguous bus positions, bad directions and calibration entries for joints not in the URDF all stop the launch with a message. Warnings (no zero offset, suspicious torque scale) are printed. URDF joints not in the table run on mock hardware (state only), so `/joint_states` always covers the whole robot.
-
-**Adding or moving a drive** is one row in `config/joints.yaml`. Then run the bring-up check (below).
-
-**Switching CSV ↔ CST** is `control_mode` in the table or `control_mode:=effort` at launch. The drive mode (SDO and 0x6060), the commanded PDO channel, the exported command interface and the controller all follow. Commands go to `/velocity_controller/commands` (rad/s) or `/effort_controller/commands` (Nm) as `std_msgs/Float64MultiArray`, one value per joint in table order.
-
-**MIT mode (`control_mode:=mit`, CiA402 mode 5, MyActuator "PVT/MIT").** The drive computes τ = kp·(p − p_fb) + kd·(v − v_fb) + τ_ff itself. The generator assigns RxPDO 0x1601 (control word, 0x607A, 0x60FF, 0x6071, PVT_KP 0x2000, PVT_KD 0x2001, 0x6060) instead of 0x1600. 0x1601 has no 0x6072, so the torque cap is written once by SDO. Commands go to `/mit_controller/commands` with 5 values per joint, in joint order: `[p rad, v rad/s, τ_ff Nm, kp, kd]`. The SafeCommandController clamps p to the soft limits, v to max velocity, τ_ff like effort mode, and kp/kd to `[0, mit_max_kp]` / `[0, mit_max_kd]` (top-level keys in the joint table, default 20 / 2). On timeout, NaN or deactivate, it holds kp = 0 and kd = the joint's damping. Gains are sent as-is ×1000. Legacy-firmware joints are rejected: they have no 0x1601. kp/kd turned out to be output-side Nm/rad and Nm·s/rad (arm01 J5, 2026-11-27). For the arm, `mit:=true` with `control_mode: arm` runs the ArmController's Mode T in mode 5 instead of CST. The arm joints get 0x1601 + 0x1603, the gripper keeps 0x1600, there is no per-cycle 0x6072, and stop searches are refused (see `modes.md`).
-
----
-
-## Command controller
-
-Both controllers are `wisco_ethercat_ros2_hw/SafeCommandController`, a forward controller with the checks the stock ones lack:
-
-- **Timeout**: no command for `command_timeout` → velocity 0, or in effort mode a damping torque (never a push). A crashed or stalled script stops the arm.
-- **Magnitude**: each joint is clamped to its `max_command` (bring-up limits from the model table unless overridden).
-- **Soft position limits**: within `soft_margin` (0.1 rad) of a limit, motion toward it is scaled down to zero at the limit; past a limit, outward commands are dropped and in effort mode outward motion is damped. Moving back in is always allowed. In effort mode this cannot stop a joint that gravity pushes through a limit; mechanical stops and the 0x6072 cap are still needed.
-- **Bad input**: NaN commands are treated as stale; arrays of the wrong length are ignored with a warning; the joints are stopped on activate and deactivate.
-
-Only the selected mode's command interface is exported, so nothing can command the other one by accident.
-
----
-
-## Velocity-mode bench checks
-
-1. `ros2 run wisco_ethercat_ros2_hw check_urdf.py` (offline). Reports left/right axis, limit, effort and velocity mismatches and URDF limits that disagree with the wired actuator model.
-2. `ethercat slaves`: every drive is in PREOP/OP and the count matches the table.
-3. Launch in velocity mode with the arm clear, then `ros2 run wisco_ethercat_ros2_hw bringup_check.py`. It jogs each drive in bus order and checks that only the named joint moved, by about the commanded amount, in the commanded direction, and asks you to confirm the right physical joint moved the right way. A failure means a wrong `bus_position` or `direction`.
-4. Zero each joint at its URDF zero pose and record the offsets in `config/calibration.yaml` (bump `version`). Until then, position limits assume the encoder zero is the URDF zero, and the launch file says so.
-5. Only then raise the bring-up limits in the model table or per joint.
-
----
-
-## Real-time setup (for 1 kHz)
-
-- PREEMPT_RT kernel; run `ros2_control_node` with RT priority (`limits.conf`: `rtprio` and `memlock` for your user).
-- Isolate a core for the control loop (`isolcpus=`/`nohz_full=`) and pin the EtherCAT NIC's IRQs to it (`/proc/irq/*/smp_affinity`).
-- Start at `update_rate:=100` (the arm01 default). The launch uses the same value for EtherCAT `control_frequency`. Raise the rate only after checking sustained loop timing and bus stability on the target machine.
-- arm01 publishes joint states at 50 Hz by default. Controllers read state interfaces directly; publishing faster adds DDS work.
-- DC sync is on (`dc_assign_activate: 0x0300` in the model table). Check that value against the drive's ESI on the bench; `0` turns DC off.
-
----
-
-## Design rule: one control stack
-
-The final robot runs every joint in one mode, MIT (CiA402 mode 5), with one control law:
-
-```
-tau = kp (q* - q) + kd (qd* - qd) + gravity(q, payload) + friction(qd, load) + tau_ff
-```
-
-Float (hand guiding), impedance, IK and joint gotos, holds and rest are not separate modes.
-They are this law with different targets and gains: float is kp = 0, a stiff move is a
-high kp. So:
-
-- **No per-feature models or knobs.** There is one gravity/payload model, one friction
-  model and one set of per-joint kp/kd limits, shared by everything. A setting tuned for
-  one feature (`float_friction_gain`, `coulomb_ff_nm`, the CSP backstop) either becomes
-  part of the shared law or stays a bring-up tool. It isn't a feature of the robot.
-- **CSP (mode 8) is a bring-up and calibration path.** Its drive gains (0x2004-0x2008)
-  tune the drive's own position and speed loops. In MIT the stiffness is our kp/kd, so
-  those gains shouldn't carry over to the final robot (check on one joint before relying
-  on it). Don't fix a tracking problem with CSP drive gains.
-- **Test features together, under load, in MIT.** A demo of one feature in its own mode
-  doesn't show that it works in the stack.
-
-Known gaps (2026-11-30, 10 lb on the rod):
-
-- In MIT the torque cap is a fixed SDO 0x6072 from `max_torque_permille` (0x1601 has no
-  0x6072), not the per-cycle `rt_max_torque_nm` clamp that CSP gets. For the load test it is
-  set to the same 90 % of peak on arm01 (J1/J2 54, J3-J5 30.6, J6/J7 9 Nm; was 14.4 / 12 /
-  18 / 3.0), so a loaded MIT run isn't capped below what J7 needed (7.9 Nm with 10 lb). In
-  MIT it is the only drive-side cap, so restore it with the RT clamps. Keep it under 3000 per mille.
-- Friction grows with load. The shared model now adds `coulomb_per_nm_gravity` x |gravity
-  torque| to each joint's Coulomb level (calibration `friction:` block, from the 5-10 lb
-  logs). `arm float` and `arm impedance` still send their own friction (`float_friction_gain`
-  x the unloaded Coulomb, no load term) instead of using it.
-
-## Arm stack (arm01, the 7-DOF test arm)
-
-For a new physical arm, follow [First-time arm01 calibration](#first-time-arm01-calibration)
-above. The default arm01 launch keeps motor enabling disabled.
-
-The calibration and control stack from the spec ("Arm Calibration and Control Stack Spec"), on top of this package's hardware layer.
-
-```bash
-# the arm (mock hardware first)
-ros2 launch wisco_ethercat_ros2_hw arm01.launch.py use_mock_hardware:=true
 ros2 launch wisco_ethercat_ros2_hw arm01.launch.py
-
-# one command per stage; --sim runs the same code on the sim backend
-ros2 run wisco_ethercat_ros2_hw arm bringup --sim      # or: python3 -m arm_stack.cli bringup --sim
-ros2 run wisco_ethercat_ros2_hw arm all --sim --quick --fresh   # every stage on one sim arm
-ros2 run wisco_ethercat_ros2_hw arm all --sim --quick --fresh --no-mocap   # the chain without mocap
-ros2 run wisco_ethercat_ros2_hw arm status
-ros2 run wisco_ethercat_ros2_hw arm export pace ~/arm_logs/SESSION.mcap out
-ros2 run wisco_ethercat_ros2_hw arm export lerobot out_dir ~/arm_logs/A.mcap ~/arm_logs/B.mcap
 ```
 
-| Stage | Command | Writes |
+Brings up EtherCAT, `joint_state_broadcaster` and the `ArmController` at 250 Hz with the newest calibration.
+With motion enabled it starts `arm node`, which moves to the hanging rest pose and holds.
+
+| Argument | Default | Effect |
 |---|---|---|
-| Passive resting reference | `arm reference` with the arm launch stopped | relative encoder zero; position holding only, gravity and travel uncalibrated |
-| Automatic local calibration | `arm autocal` with the arm launch stopped | reference offsets, tested local motion envelope, effective gravity model and validation |
-| Optional measured arm coordinates | `arm commission --write-config` with the arm launch stopped | direction and encoder scale in the joint table, zero offsets and usable limits in a calibration YAML |
-| Powered arm check | `arm bringup --soak-s 10` with the powered launch running | PASS/FAIL report for confirmed small jogs and holding |
-| 1 Indicator | `arm indicator` | nothing (report: 90° step vs protractor, torque sign, 0x6077 units, nulls) |
-| Optional jig re-zero | `arm zero` with motor enabling disabled | `zero_offsets_rad` |
-| Optional powered stop search | `arm limits` | `soft_limits_rad` (3° inside each stop; the URDF range for a `hard_stops: false` joint) |
-| 4 Torque constant | `arm kt` | `kt_output_nm_per_a` |
-| 5 Gravity comp | `arm gravity --fit-masses` | `link_inertials`, gravity-fit validation |
-| 6 Friction | `arm friction` | `friction` |
-| 7 Latency | `arm latency` | `latency_ms` |
-| 8 Kinematics | `arm pivot` | `validation.pivot_spread_mm` |
-| Plate kinematics (no mocap) | `arm plate` | `zero_offsets_rad`, `kinematic_overlay`, `joint_stiffness_nm_per_rad` |
-| Mocap kinematics | `arm mocap-calib` | `zero_offsets_rad`, `kinematic_overlay`, `joint_stiffness_nm_per_rad` |
-| 9 PACE | `arm pace` | `pace` |
-| Mocap repeatability | `arm mocap-repeat` | `validation.repeatability_rp_mm` (+ tuned settings to apply) |
-| ISO 9283 repeatability | `arm repeat [--indicators]` | `validation.repeatability_rp_mm` |
-| Release gate | `arm validate` | `validation.*`, report beside the calibration file |
-| Float check | `arm gravity-check` | joint config `float_friction_gain` (with `--write-config`) |
+| `enable_motion` | `true` | Enable the drives and hold. `false`: feedback only (first-time commissioning) |
+| `mit` | `true` | MIT session; `false`: CSP session (§2) |
+| `go_to_rest` | `true` | With motion enabled, move to rest first |
+| `arm_node` | `true` | Start `arm node` (§4). `false`: the old separate `arm rest` + `arm guard` |
+| `trip_deg` | `5.0` | arm node: a joint this far behind its target for 0.1 s trips |
+| `calib_version` | newest | Load version N (e.g. `calib_version:=18`). Give every `arm` command in that session `--calib-version N` too: a command whose calibration differs from the controller's refuses to run. |
+| `calibration_file` | newest | Load a specific file |
+| `use_mock_hardware` | `false` | No bus (mock_components). Starts no arm node. |
+| `update_rate` | `250` | Controller rate and EtherCAT cycle. **Leave it on the laptop:** at 1 kHz RMD-X drives randomly ignore RxPDO (2026-11-24). 1 kHz is the Rockchip's Phase 0 target. |
+| `joint_state_rate` | `50` | `/joint_states` rate |
+| `command_timeout` | `0.05` | Seconds without a command before the hold |
 
-### Float (teach / hand guiding) and gravity-check
+**Current hardware (since 2026-11-28): 7 drives, no gripper.** The temporary gripper (an X4-10 at bus
+position 7) is off and the PLA rod is back on J7. The `gripper:` block in `arm01.yaml` is commented out,
+so the launch expects 7 drives and the gripper joint is mocked. To put it back, uncomment the block and
+re-stamp `joint_config_hash` in the calibrations you use. The gripper then gets its own
+`gripper_controller` (parallel gripper action, grip force = its fixed 0x6072 cap) and `arm rest` parks it
+5° short of its closed stop.
+
+### test_bench
 
 ```bash
-arm float                                   # Ctrl-C ends it: damps to a stop, then a Mode P hold
-arm float --lock shoulder_pitch,shoulder_roll --payload 0.8@0,0,0.05 --record   # MCAP every cycle
-arm float --sim --duration 4                # sim: an operator pushes tool0 sideways, then lets go
-arm gravity-check [--payload KG@x,y,z] [--write-config]
+ros2 launch wisco_ethercat_ros2_hw test_bench.launch.py control_mode:=velocity
 ```
 
-`arm float` (`arm_stack/control/float_mode.py`) runs Mode T with kp = 0: RT gravity comp (plus the payload), Coulomb help `float_friction_gain x Fc x ramp(|qd|)` with a 0.02 rad/s deadband and a 0.03 rad/s smoothstep ramp (zero at rest, so it cannot start a drift; gain < 1, so a joint let go always stops), optional `--damping` (RT kd), and spring-damper walls from 10° inside the soft limits. Safety: any joint above 0.5 x `max_vel` latches strong damping (no friction help) until all are below 0.25 x for 0.2 s; every command carries the bring-up torque clamp; the 50 ms watchdog is unchanged. `--lock` holds joints with a stiff RT PD (5 x / 2 x the joint gains) plus a slow integrator: the controller switches CSP/CST for the whole arm, so a per-joint Mode P hold is not available. `--friction-gain` (one value or one per joint) overrides the joint config's `float_friction_gain` (default 0.6).
+The generic joint table, for one or a few drives. See §10.
 
-`--payload KG@x,y,z` is a point mass in the tool0 frame. It rides on the command as an optional trailing `[kg, x, y, z]` block (`ArmController` keeps it, adds it to the inertia of tool0's parent link, and uses it in Mode P, Mode T and the watchdog fallback; kg 0 clears it, commands without the block leave it; parameter `payload_frame`, default tool0). Float and gravity-check always send one (none without `--payload`), so it is never left from an earlier session.
+---
 
-### Impedance (compliant hold / move)
+## 4. arm node
+
+`arm_stack/hw/arm_node.py`, started by the launch when motion is enabled. It is the one program that
+owns the arm. The `arm` commands work as before, through it.
+
+- **One owner at a time.** An `arm` command takes the arm (a lease) on its first motion command and gives it back when it exits. A second command that wants the arm is refused with who holds it: `arm: The arm is busy: "arm goto" (pid 122142) holds it, for 5 s. Stop it first (Ctrl-C), or wait.` Read-only commands (`arm torques`, `arm status`) need no lease.
+- **A client that dies** (no heartbeat for 1 s) loses the lease and the arm holds where it is.
+- **Trips.** A joint more than `trip_deg` (5°) behind its target for 0.1 s trips. Checked: `~/goto` paths (goto, rest, show) against the controller's per-cycle reference, and Mode P streams with kp ≥ 5. Not checked: Mode T and kp < 5 (float, impedance, torque streams), targets past the soft limits (`arm limits` pushing into a stop on purpose), and the node's own rests. On a trip the node takes the arm back and holds with the RT clamps; the client exits with the reason (`arm node took the arm back: tripped: J4 elbow 5.59 deg behind its path target ...`). The next command clears it.
+- **Drive faults** (what `arm guard` did): the controller holds the other joints and the faulted one goes limp. The node resets that drive once (`~/reset_faults`, only drives in FAULT), then rests with the RT clamps. If the drive is not back within 3 s, the other joints keep holding and the node stays in `fault`: support the arm, stop the launch, power-cycle the drives. A second fault within 60 s of a recovery is not reset again. The rest move does not check for obstacles.
+- **Session log.** One MCAP per launch, `~/arm_logs/arm01_<date>_<time>_session.mcap`: every controller state at 250 Hz (with `q_target` and `tau_out`), every command sent or forwarded, and events (leases, refusals, gotos, trips, faults, rests). About 90 MB per hour. Commands still write their own per-command sessions.
+- **Status:** `ros2 topic echo /arm_node/status` (JSON, 10 Hz and on change): `state` (`starting`, `idle`, `busy`, `resting`, `tripped`, `fault`, `error`), the owner, last refusal and trip, and `bypass`: anything publishing straight to the controller (`orin_tester.py`, the streaming topics), which still works but is not supervised.
+- Interfaces are plain topics under `/arm_node/` (`lease`, `command`, `goto`, `status`). `RosArmClient` takes the lease itself, so there is no separate client class.
+- `arm guard` refuses to start next to the node.
+- No-arm check of all of the above: stop the launch, then `python3 test/arm_node/acceptance.py` (stand-in controller, the real node and real `arm` commands, about 4 min, 13 checks).
+
+**Still to build**, in order (each phase ends on the arm, bare then with 5 lb):
+
+| Phase | Builds | Done when |
+|---|---|---|
+| 1–2 (built, arm test pending) | owner, lease, status, startup rest, session log; trips and fault recovery | Every `arm` command runs unchanged through the node; a second one is refused; a goto pushed into a held joint trips; a pulled drive recovers once and rests |
+| 3. Native moves | `move` / `move_ee` actions; goto, rest, joint-test, show become thin clients | Same stutter table as today; Ctrl-C at any point holds, then rests |
+| 4. Streams | `joint_stream`, `ee_stream` (IK via `IKTracker`), `acquire`; `orin_tester.py` moves to it. One acceleration feedforward (M(q*)·qdd* + payload) and one sticky payload for every source | A 100 Hz end-effector stream (scripted, then Quest) tracks and trips on a blocked joint |
+| 5. Close the side doors | controller parameter `exclusive_source:=arm_node` | Only the node can move the arm in a normal launch; `arm_node:=false` keeps today's behaviour for bring-up |
+
+Open questions: the Quest message (rate, deadman button) decides the `ee_stream` contract; whether a
+policy keeps a raw torque option through a lease; a gripper action on the node when the gripper returns.
+
+---
+
+## 5. Moving the arm
+
+These need a launch with motion enabled. They plan a min-jerk path, the controller runs it, and the arm
+keeps holding the goal afterward. Ctrl-C stops and rests; a second Ctrl-C, or `--no-rest`, holds.
+Per the roadmap, Cartesian paths and the show/wave demos are frozen: they keep working but get no new features.
+
+| Command | What |
+|---|---|
+| `arm rest` | Slow move (0.25 rad/s) to the hanging rest: J1 +90°, all others 0, kept 3° inside the soft limits. The launch runs it at startup. |
+| `arm goto J1..J7` | Joint angles in degrees. `--speed` (rad/s, default 0.25). Rejected past a soft limit or in a keep-out. A straight line that would cut the J1/J2 keep-out goes round its corner via a waypoint 3° clear (printed as `via …`); `arm rest` does the same. |
+| `arm goto-xyz X Y Z` | tool0 position (m, base frame). IK seeded from the current pose; tries the wrist locked, then wrist locked with the elbow seeded off its stop, then the whole arm, and takes the first legal answer. tool0 is still the old peg tip 16 cm off J7's axis, so J7 moves it a lot. |
+| `arm goto-pose X Y Z R P Y` | Position and orientation (fixed-axis RPY, R = Rz·Ry·Rx). No numbers: prints the current pose. No keep-out fallback. Ambiguous near pitch ±90°. |
+| `arm wave` | Raise the hand and rock the elbow (`--waves`, `--swing-s`), one goto path, then rest |
+| `arm show` | The wishbone demo (needs the gripper). `--gripper-stops`, `--save-pose reach/wave`, `--show-scale F`. Poses are in `arm_stack/control/show.py` and `arm01_show.yaml`. |
+
+IK refuses goals off by more than 1 mm / 0.5°, past a soft limit or in a keep-out. Paths are joint-interpolated,
+so the tool does not move in a straight line.
+
+**`--mode T`** (goto, goto-xyz, goto-pose; MIT launch) moves along the impedance min-jerk path with the impedance
+spring (`--kp-scale`/`--kd-scale`), springs at the goal for `--duration` (1 s), then holds with the config gains. It lands
+within the friction band (about (friction + gravity error) / kp: 1–1.5° on J3/J4), so less exact than a plain
+goto. A joint more than 5° short exits 1, so a `&&` chain stops.
+
+**Shared options** on goto, goto-xyz, goto-pose, rest, joint-test and show:
+- `--payload KG@x,y,z` (a point mass in the tool0 frame, sticky; `0` clears) or `--payload NAME` (a load from `arm payload`). The 5 lb on the rod: `--payload 5lb` (measured 2026-12-01: 2.27 kg, COM 10 cm back from tool0); older runs used the estimate `2.27@0,0,-0.048`.
+- `--rt-clamp`: torque clamps at the RT limits (`rt_max_torque_nm`, 90 % of peak since 2026-11-28: J1/J2 54, J3–J5 30.6, J6/J7 9 Nm) instead of the procedure limits. Needed for heavy loads. 90 % of peak is not a continuous rating: the motors heat.
+
+### Joint test and heavy-load runs
 
 ```bash
-arm impedance                               # spring-damper about the current pose; Ctrl-C: Mode P hold
-arm impedance 90 10 0 30 0 0 0 --speed 0.25 # min-jerk to the goal (deg) in Mode T, then hold it compliantly
-arm impedance --kp-scale 0.5 --kd-scale 1 --spring-fraction 0.3 --payload 0.8@0,0,0.05
-arm impedance --sim                         # sim: 5 N sideways on tool0 for 1.5 s, then let go
+arm joint-test [J1 J2 ...]
 ```
 
-`arm impedance` (`arm_stack/control/impedance.py`) adds no controller of its own. It streams setpoints into the RT loop's existing Mode T law, `tau = Kp(q_d - q) + Kd(qd_d - qd) + g(q) + tau_ff`, which ArmController runs every bus cycle with the soft-limit springs, keep-outs and torque clamp. The setpoints:
+From the held pose, each joint in turn jogs +A, −A and back while the others hold. It trips on a tracking
+error over 2°, another joint moving over 1°, or a speed over 2 × peak + 0.2 rad/s (speed from the measured
+position over 30 ms; the drive's speed reading spikes during gearbox stick-slip). Ends holding.
 
-- **Gains:** kp and kd are `--kp-scale` / `--kd-scale` times the joint config `gains`. The default 1x held arm01 steady in CST. The caps are 2.5x for kp and 1.5x for kd, float's lock gains and the stiffest Mode T run on arm01 so far; more damping than that limit-cycled.
-- **Spring cap:** the anchor is saturated to within `--spring-fraction` (default 1.0) x clamp / kp of the measured angle. The spring torque is capped there, so a hard push makes the joint yield instead of loading the drive to its clamp, and a big push released does not snap back at full torque. The wrist springs cap at 2.5 Nm, so a firm push on the tool still moves it.
-- **Friction:** Coulomb help acts only along the anchor's velocity (float's deadband and ramp), so it is zero while holding and cannot start a drift.
-- **Safety:** float's over-speed and oscillation trips apply, and every exit glides to a Mode P hold. On hardware the stage needs a validated gravity fit and ends at rest unless you pass `--no-rest`.
+| Option | Effect |
+|---|---|
+| `--amp-deg A` | Jog amplitude (default 5°) |
+| `--rom-frac F` | Sweep F of the soft-limit range, centred on the pose; replaces `--amp-deg` |
+| `--speed V` | Peak speed, rad/s (default 0.2) |
+| `--side pos\|neg` | One side only |
+| `--trip-deg D` | Trip thresholds |
+| `--keep-going` | Trips become notes; still stops past 10°, or at the hard speed limits |
+| `--yes` | No Enter between joints |
 
-The Orin path is the same law with the config gains: `~/joint_torque` with `position` set. Joint space only, with no Cartesian (J^T F) impedance. In sim (no injected errors), the static deflection under a push matches Kp⁻¹JᵀF to within 0.01° and returns to within 0.01° on release. Untested on the arm.
-
-`arm gravity-check` (`arm_stack/calib/gravity_check.py`), complementing validate's hold test:
-1. at N poses (6, `--quick` 3) the arm floats with no friction help or damping for 3 s; per joint, the drift's acceleration through the mass matrix (with armature) plus the friction model gives the gravity residual; > 5% of peak gravity is flagged. Joints that do not move are reported as below the breakaway.
-2. per joint, others locked: a torque kick each way, then float at gain g; bisection for the largest g that still stops within 2 s (above the breakaway the joint creeps), and 0.9 x that is the recommended `float_friction_gain`, written to the joint config by `--write-config`.
-
-### Without mocap: divot plate and indicator cube
-
-Kinematics and repeatability have a path that needs no mocap. `arm all` picks it when the client reports no mocap (`--no-mocap` makes the sim do that): `plate` instead of `mocap-calib`, `repeat` on the indicator cube instead of `mocap-repeat` (its tuning is skipped with the reason), and `validate` measures repeatability on the cube.
-
-- `arm plate`: a machined plate with 6 to 9 divots at known positions (`plate:` in the joint config; the numbers there are placeholders until the plate drawing exists, `needs_drawing: true`). Hand guide the probe tip into each divot in several configurations, then again with the 1 kg test mass hanging. One fit from tip positions only, with the plate's divot spacing as the length reference: plate pose, probe-tip offset, joint zero offsets, a rank-selected part of the kinematic overlay, stiffness and backlash (`calib/kinfit.py`, shared with mocap-calib). J1's zero folds into the plate pose and keeps its jig value. J7's zero and the probe's angle about J7 are one parameter: the tip offset is stored folded into J7's zero and origin (exact at tool0; its radial part is reported). The report gives each parameter's observability and 1 sigma and the condition number. The held-out divots (`plate.held_out`) are never fitted: their tip RMS and the pair distances to the other divots, measured against the drawing, validate the fit (with the parameters as stored). Pass: held-out RMS < 0.5 mm, condition number < 1e4.
-- `arm repeat --indicators`: ISO 9283 (warm-up, 5 poses x 30 cycles, `--quick` 6) with three orthogonal dial indicators on a cube on the flange (`indicator_cube:` in the joint config, `arm_stack/hw/indicator_cube.py`). Translation only, one pose per fixture setup: set the stand and zero the indicators at a pose, run its cycles, move to the next. On hardware you type the three readings (mm) each cycle while the arm holds; digital indicators can go through `SerialIndicatorReader` (a stub until the interface is on the bench). `arm validate` without mocap asks before using the cube; the sim uses it automatically.
+5 lb load test from a level lateral raise (older notes used J2 95 to make up for the J2 zero error that v26 fixed):
 
 ```bash
-arm plate                      # hardware: prompts for each divot and configuration
-arm repeat --indicators        # hardware: prompts per pose (fixture) and per cycle (readings)
-arm plate --sim --quick        # sim operator: truth IK into each divot
-arm repeat --sim --quick --indicators
-arm all --sim --quick --fresh --no-mocap
+A="--rt-clamp --payload 5lb"
+arm goto 90 90 0 0 0 0 0 $A --speed 0.3 && sleep 3 && \
+  arm joint-test J1 J2 J3 J4 J5 J6 J7 $A --rom-frac 0.5 --speed 1.0 --keep-going --yes
+arm rest $A
 ```
 
-### Single-joint bench (Phases 1 and 2, before the arm is assembled)
+Without `--rt-clamp` the procedure limits (J2 12 Nm, J6 2.5 Nm) are below what 5 lb needs at full reach
+(J2 ~16, J6 ~3.1 Nm). Results so far (2026-11-28 to 12-02): J6 needs more than 4 Nm to move the load; J7 gave
+1–9° when other joints changed its load and stopped delivering more than ~2 Nm after long runs (cause unknown,
+possibly thermal derating); J5 sticks ~100 ms (≤ 0.6°) at each stroke start (static 1.3–1.7 Nm vs 0.3–0.6 moving).
 
-`config/arms/bench01.yaml` is one actuator on a stand with a lever on its output (`urdf/bench01/bench01.urdf`: shaft horizontal, q = 0 with the lever level, +90° hanging down, test masses on a hook 0.25 m out). The same stages run on it; `--arm` takes a name. Every actuator, spares included, goes through it, so give its serial and model: results go to `config/calib/bench01/<serial>/` and every version carries `actuator_serial`.
+---
+
+## 6. Compliant and hand-guided
+
+These send their own gains, so you can push the arm. They need an MIT launch and a non-relative calibration.
+They end at rest unless `--no-rest`.
+
+### `arm float`: teach / hand-guide
+
+kp = 0: the arm floats in gravity comp. Per joint: τ = g(q) + Coulomb help (deadband 0.02 rad/s, smoothstep
+ramp; gain < 1, so a joint let go always stops) − damping·qd + spring walls from 10° inside the soft limits.
+Any joint above 0.5 × max velocity latches strong damping until all are below 0.25 × for 0.2 s.
+
+| Option | Effect |
+|---|---|
+| `--lock J,..` | Hold these joints stiff |
+| `--friction-gain G` | Coulomb help fraction < 1 (default: joint config `float_friction_gain`, 0.55 on arm01, J3 0.35) |
+| `--damping D` | Viscous damping, Nm·s/rad (default `float_damping`: 0.3, J5 0.6) |
+| `--payload`, `--duration S` | As above |
+| `--record [PATH]` | Log every cycle to MCAP (kinesthetic teaching) |
+
+Float depends entirely on the gravity model: a model error shows up as drift.
+
+### `arm impedance`: spring around a pose
 
 ```bash
-# Phase 1: bring-up and the indicator check (commands 0° then 90°, you type the protractor
-# reading; also torque sign against gravity, 0x6077 units, and every null left in the joint row)
+arm impedance                                   # spring about the current pose
+arm impedance 90 10 0 30 0 0 0 --kp-scale 1.5   # min-jerk to the goal, spring there
+```
+
+It streams setpoints into the same law: kp, kd = `--kp-scale` / `--kd-scale` × config gains (caps 2.5 / 1.5).
+The anchor stays within `--spring-fraction` (default 1.0) × clamp / kp of the measured angle, so a hard push
+makes the joint yield and a released push does not snap back. When held back, the anchor never leads by more
+than that, and the run ends where the arm is when its time runs out. Checked on arm01 in MIT (2026-11-27):
+pushed 6–17° and released, it returned to within ~1°; hands-off it settles 0.1–1.1° off. Joint space only.
+
+`arm float` and `arm impedance` still add their own friction help instead of the shared load-dependent model
+(open item, §14).
+
+---
+
+## 7. Streaming from another program
+
+For the Jetson, a policy or teleop. Topics on `/arm_controller/`. **Stream at ≥ 50 Hz** (100+ better):
+a 50 ms gap makes the arm hold. The newest message on any of these wins.
+
+These go straight to the controller, around `arm node`: no lease and no trips, and an `arm` command running
+at the same time fights them. Supervised streams are arm node phase 4.
+
+| Topic | Type | Mode | Contents |
+|---|---|---|---|
+| `~/joint_position` | `sensor_msgs/JointState` | P | position (required), velocity (optional ff, extrapolated), effort (optional extra ff). Gravity and friction are added. |
+| `~/joint_torque` | `sensor_msgs/JointState` | T | effort per joint; all zeros floats the arm (gravity and friction added unless `torque_compensation:=false`). Optional position adds a config kp/kd hold. |
+| `~/goto` | `Float64MultiArray` | P | `[max_speed, q[n]]`, or waypoints `[s1, q1[n], s2, q2[n], ...]` as one path |
+| `~/command` | `Float64MultiArray` | P or T | Low level: `[mode (0 P, 1 T), flags, friction_ff_gain, q[n], qd[n], kp[n], kd[n], tau_ff[n], torque_clamp[n]]`, NaN = unset, optional `[kg, x, y, z]` payload |
+| `~/joint_state` | out | | position, velocity, measured torque every cycle |
+| `~/state` | out | | `[t, mode, fallback, limit_hit, clamped, q, qd, tau_meas, tau_out, q_target, status, mode shown, kp, kd, 0x607A, 0x6071, 0x6072 cap (Nm), 0x60B2 offset (Nm)]` |
+
+The payload block rides on a command, is kept by the controller (added to tool0's parent link, used in every
+mode and the watchdog hold), and is cleared by kg = 0.
+
+**`orin_tester.py`** drives this API by hand (`ros2 run wisco_ethercat_ros2_hw orin_tester.py --rate 100 --speed 20 --max-torque 3`):
+`p a1..a7` / `p J a` move (deg, min-jerk), `t J n [S]` torque pulse and `tc J n` continuous torque (MIT launch),
+`speed`, `s` state, `hold`, `rest`, `q` quit. Everything is capped at `--max-torque`.
+
+---
+
+## 8. Watching without moving
+
+| Command | Needs | What you get |
+|---|---|---|
+| `arm status` | nothing | Active calibration version, relative or URDF coordinates, contents |
+| `arm telemetry --cyclic` | launch **stopped** | Live positions and drive status with enabling off; move the arm by hand. Ctrl-C releases the bus. |
+| `arm telemetry --log-angles FILE.csv` | launch stopped | Save labeled poses (`--manual-shoulders` also logs measured J2/J3) |
+| `arm telemetry --diagnose-encoders` | launch stopped | Drive encoder registers vs cyclic positions |
+| `arm torques` | launch running | Live per-joint table (below), every cycle logged to `~/arm_logs/torques_<time>.csv` |
+| `arm torques LOG.csv` | a log | Peaks, time over rating, highest share of cap, largest tracking error, and plots (`--png OUT.png`) |
+| `arm reset-faults` | launch running | Re-enable drives in FAULT; the controller holds them where they are |
+| `ros2 topic echo /arm_node/status` | launch running | §4 |
+| `drive_telemetry.py [--log FILE]` | launch running | Supply voltage, motor current, motor and drive temperature per drive (TxPDO 0x1A02, raw units, check against a meter). Not yet verified on hardware. |
+| `arm export pace SESSION.mcap OUT` | logs | Convert a session for PACE |
+| `arm export lerobot OUT A.mcap [...]` | logs | LeRobot dataset (`--repo-id`, `--fps`) |
+
+`arm torques` columns: `q`, `err` (target − actual, deg), `tau` (measured 0x6077, Nm), `ff/cmd` (what we sent),
+`cap`, `%cap` (in MIT the fixed SDO cap, marked `*`), `peak`, `>rated s`. Flags: `RATED` over the continuous
+rating, `CAP` at ≥ 80 % of the cap, `FAULT` / `DISABLED` for a drive not enabled (left out of the peaks).
+
+Stage commands log MCAP sessions to `~/arm_logs` (`--log-dir`, `--no-log`).
+
+---
+
+## 9. Calibration
+
+### Versions
+
+Every stage that passes writes a new `config/calib/arm01/<date>_v<N>.yaml` (`--force` writes a failing one,
+marked). Files are append-only and never edited by hand. Restart the launch to load a new one.
+
+- A stage run on a pinned version (`--calib-version 18`) builds on that version and numbers the result after the newest (e.g. a gravity refit on v18 writes v21 with v18's fit plus the new one, stage `gravity on v18`).
+- The launch refuses a version whose `joint_config_hash` does not match the current `arm01.yaml`. After an `arm01.yaml` edit, re-stamp the versions you still use.
+- `autocal`, `commission`, `reference`, `rig` and `all` refuse `--calib-version`.
+- With a **relative** reference (from `arm reference`) the controller only holds: motion is rejected and there is no CAD gravity model.
+
+Recent history: v18 (bare arm + rod), v20 (gripper fit, accepted but not passed), v22–v25 (repeatability,
+repin, gravity refits), **v26** (2026-12-01): J2 read ~6° high; the real lower stop is ~−6°, not the CAD
+−0.12°. v26 shifts J2's zero and soft limits by −6° and refits gravity. Poses saved in joint angles before v26
+sit 6° higher at J2. `arm autocal --cad-align` would undo it.
+
+### First-time calibration of a new arm
+
+Run `arm status` first. Most procedures run their own bus, so the launch must be stopped.
+
+**A. Fastest: resting reference, then local autocal**
+1. Motors disabled, electronics powered, arm settled with clearance. `arm reference`, confirm `yes`. Every joint's resting position becomes 0 relative degrees. Nothing moves. Save it once and reuse it; check encoder continuity after a power cycle.
+2. Support the arm, `arm autocal`. It captures the start, prints the envelope (±10° default, `--travel-deg` down to 0.5), asks `yes`, holds, waits for Enter once the support is off, then sweeps each joint across the envelope (≤ 12°/s), takes 24 settled measurements from both directions and fits a local gravity model, validated on separate poses. Any tracking, fault, saturation or fit failure aborts and keeps the previous calibration. It stays holding afterward: support the arm before Ctrl-C.
+3. This is local commissioning only: no CAD coordinates, no full travel, no physical masses.
+
+**B. From a registered CAD pose.** Place the arm at the printed `home_pose_rad` with a fixture (motors off), `arm autocal`, confirm, remove the fixture when it holds. It sets zero offsets from that pose and fits gravity over a ±3° envelope (`--travel-deg` up to 10). The result is `local_passed`; full gravity feedforward needs fit poses spanning ≥ 30° per loaded joint (`arm gravity --fit-masses`).
+
+**C. Mechanical-stop zeroing** (OpenArm style, no angle gauge). Support the arm roughly at `home_pose_rad` (within `--stop-tolerance-deg`, 10), `arm autocal --stop-zero`. Each joint with hard stops creeps (6°/s, others held) into its nearer stop twice under a clamp of modeled gravity + 12 % of peak; contacts must repeat within 0.25° and lie near the CAD angle; the zero is set so the contact reads the CAD angle and soft limits go 3° inside. J1 has no stop (`hard_stops: false`) and keeps the rough reference: check it with `arm indicator`. Saves only if all pass. `--verify-stop JOINT` seats a stop by hand twice and compares it with the configured endpoint. CSP launch only.
+
+**D. Measured coordinates by hand** (`arm commission --write-config`, launch stopped, drives disabled, exactly 7 drives):
+1. Per joint, in the model's angle convention: place it at angle A, let it settle, type the measured angle; repeat at B (≥ 5° apart); return to A (must agree within 0.2°); then the lower and upper usable endpoints (the software takes 3° more off each end). Repeat for all seven. Wait for "Saved measured calibration".
+2. Terminal 1: `ros2 launch wisco_ethercat_ros2_hw arm01.launch.py` (arm supported, inside the limits).
+3. Terminal 2: `arm bringup`. Confirm each ≤ 3° jog only if that joint alone moves the expected way, then the 10 s hold check must PASS.
+4. Terminal 2: `arm indicator` (clear the travel area first: the arm moves home before the first prompt). Steps of up to 90° must agree within 0.5°. Look for a constant offset (e.g. 4° and 94° at 0° and 90°): that is a model-zero error to resolve before accepting.
+
+Then the stages below for torque, gravity and validation.
+
+### Stages
+
+Each prints PASS/FAIL and writes a version if it passes. Hardware stages need a running launch with motion
+enabled and end at rest unless `--no-rest`. `--quick` runs fewer poses. Stages that need more joints report SKIP.
+
+| Stage | Mode | What it does | Writes / pass |
+|---|---|---|---|
+| `bringup` | P (10 % clamp) | Slaves in OP, DC locked; jogs each joint (you confirm by eye); checks the gravity holding-torque sign matches the URDF. A light wrist load can hide a reversed wrist joint: check with an offset load. | Signs match; `--write-config` saves directions |
+| `indicator` | P | Commands 0° then 90°; you type the real angle | 90° step within 0.5° |
+| `zero` | motors off | Zeroing jig, 5 re-seats | Spread < 0.1° |
+| `limits` | P, CSP launch only | Creeps into each hard stop, soft limits 3° inside | `soft_limits_rad` |
+| `kt` | P | Known mass on a lever, three loads | `kt_output_nm_per_a`, within 15 % of datasheet |
+| `gravity` | P (run on a CSP launch) | Slow up/down sweeps at many poses; fits link first moments (`--fit-masses` also masses, `--fit-tool` only the tool on top of a version, `--fit-poses` / `--test-poses`). Data always saved to `~/arm_logs/gravity_*.yaml`; `--from-data` refits without moving. Refuses to write any fit, `--force` included, when a joint's holding torque correlates under 0.8 with model gravity (a reversed joint). | `link_inertials` |
+| `gravity-check` | T (MIT launch) | Floats at N poses for 3 s, gravity residual per joint from the drift; finds the largest non-creeping `float_friction_gain` (`--write-config`) | Drift bounds |
+| `friction` | P | Constant-speed sweeps, 5 speeds × 2 directions | `friction`, R² > 0.9 |
+| `latency` | P and T | Position chirp (servo lag) and torque chirp (transport delay, 0x6071 sent vs 0x6077 read) | `latency_ms` |
+| `pivot` | T, hand-guided | Probe tip in a divot, 20–30 configurations | Spread < 3 mm |
+| `plate` | T, hand-guided | Divot plate with and without a load; fits zeros, kinematic overlay, stiffness. Plate numbers are placeholders until the drawing exists. | Held-out RMS < 0.5 mm |
+| `mocap-calib` | P | 50–100 poses with a marker cluster | zeros, overlay, stiffness |
+| `pace` | P | Chirp per joint, replayed in sim, CMA-ES fits armature, friction, delay (CSP gains from `drive_gains`) | `pace` |
+| `mocap-repeat` | P | ISO 9283 with mocap; separates backlash, compliance, drift | `validation.repeatability_rp_mm` |
+| `repeat` | P, or T with `--mode T` | ISO 9283: warm-up (`--warm-min`, 20), 5 poses × 30 cycles. `--indicators` (dial-indicator cube; one number per cycle with one indicator), `--approach both` (per-side RP plus the reversal gap), `--here` / `arm repeat J1..J7` (one pose), `--lift-mm L`, `--payload`. | RP < 0.5 mm, drift < 0.25 mm |
+| `validate` | P | Release gate: repeatability, hold and more (`--replay` teleop sessions) | All four tests |
+| `payload --name N [--mass KG]` | P | Two passes over the same poses, without and with the load, so the arm's own model error cancels; fits mass and COM in tool0 | `config/payloads/<arm>/N.yaml`, held-out fit ≥ 75 % |
+| `all` | `--sim` only | Every stage in order (`--no-mocap`: plate and indicator chain) | |
+| `rig` | bench01 | Single-actuator lever rig (§10) | |
+
+**Hardware repeatability** (the drives' own loop on the output encoders, without our model): CSP launch,
+`arm repeat --indicators --approach both`, and give `--payload` for a load so the CSP torque cap (|feedforward| +
+`csp_torque_margin_nm`) has room. `--mode T` measures it the way the final robot runs, through MIT.
+
+**Refitting gravity for a new tool** (only the tool's mass and COM on link7, the arm's links stay): CSP launch on
+the base version, then `arm gravity --calib-version N --fit-tool --fit-poses 24 --test-poses 8`.
+
+---
+
+## 10. Single-joint bench
+
+`test_bench.launch.py` with the generic table (`config/joints.yaml`) and the `SafeCommandController` in front
+of the drives (0.1 s timeout). Defaults: 100 Hz, motion disabled. Commands are `Float64MultiArray`, one entry
+per joint in table order.
+
+| `control_mode` | Drive | Topic | Per joint | When stale |
+|---|---|---|---|---|
+| `velocity` | CSV 9 | `/velocity_controller/commands` | rad/s | 0 |
+| `effort` | CST 10 | `/effort_controller/commands` | Nm | Damping only |
+| `mit` | PVT 5 | `/mit_controller/commands` | `[p, v, τ_ff, kp, kd]`, optional 6th: drive mode 5 / 8 / 10 | kp 0, kd = damping |
+| `arm` | MIT or CSP | ArmController, §7 | | Hold |
+
+MIT bench notes: gains are output-side Nm/rad and Nm·s/rad, clamped to `mit_max_kp` / `mit_max_kd` (default
+20 / 2). Needs RxPDO 0x1601 (not on legacy firmware) and our driver fork. Bench check on J5, 2026-11-27: all 7
+drives take mode 5; τ_ff ±0.30 Nm commanded gave +0.298 / −0.295 measured; kp 20 to 100 with no buzz; switching
+5 ⇄ 8 ⇄ 10 with no bump, 125–155 ms to take effect.
+
+| Command | Needs | What it does |
+|---|---|---|
+| `check_urdf.py` | offline | URDF axes, limits and effort against the actuator models |
+| `bringup_check.py` | velocity mode | Jogs each drive in bus order, checks only that joint moved the right way. Catches a wrong `bus_position` or `direction`. |
+| `pp_test --position N [--move]`, `--all [--move]` | **no launch** | Standalone master in PP mode. Without `--move`: checks the live CoE descriptors and PDO mapping (SM2 0x1601+0x1602, SM3 0x1a00) against the 260424 ESI with controlword 0. With `--move`: one +5° step at 2°/s (type `MOVE`), current capped at 10 % of rated; pass = operation enabled, bit 10, within 0.15° for 100 ms. Built only where CMake finds IgH and the driver. |
+| `multi_velocity_cmd.py` | velocity | Demo velocity wave (`demo:=true`) |
+| `multiple_act_command.py` | effort | Demo torque pulses with stiction feedforward (`demo:=true`) |
+| `example_torque_command_ros_node.py` | effort | Torque pulse on one joint (legacy) |
+
+Bring-up order for new wiring: `check_urdf.py`, `ethercat slaves` (count matches), `bringup_check.py` in velocity
+mode, zero each joint, and only then raise the bring-up limits.
+
+**bench01 rig** (`config/arms/bench01.yaml`, `urdf/bench01/`): one actuator with a lever on its output. Every
+actuator, spares included, goes through it; results go to `config/calib/bench01/<serial>/`.
+
+```bash
 arm bringup   --arm bench01 --serial SN123 --model x4_36
 arm indicator --arm bench01 --serial SN123 --model x4_36
-
-# Phase 2: the lever rig, per actuator: zero (lever level), kt on the three hook masses
-# (rig.test_masses_kg for the model), gravity (lever COM), friction, latency; then
-# rig_<date>_v<N>.yaml beside the versions with the gate (Kt linear across 3 loads, friction R² > 0.9)
-arm rig --arm bench01 --serial SN123 --model x4_36
-
-# the same in sim
-arm indicator --sim --arm bench01 --fresh
+arm rig       --arm bench01 --serial SN123 --model x4_36   # zero, kt on 3 masses, gravity, friction, latency
 arm rig --sim --quick --arm bench01 --serial SIM-1 --fresh
-arm all --sim --quick --arm bench01 --fresh    # every stage; pivot / mocap / validate SKIP on 1 joint
 ```
 
-The rig's lever length, hook point and test masses are under `rig:` in `bench01.yaml`; kt uses them instead of its default 0.15 m lever and computed loads. On hardware the stages prompt for each mass and for the lever-level zero. Hardware runs still need a launch for bench01 (the arm01 launch file is hard-wired to arm01's joint table).
-
-Layout:
-
-- `urdf/arm01/arm01.urdf`: the CAD team's `full_assembly_urdf` export (Onshape capture, audited inertials and harness), converted by `tools/cad/import_full_assembly.py` to this repo's joint/link names and base frame, with `flange` and `tool0` added (the ledger at the top of the URDF lists every frame convention and assumption; regenerate, don't hand-edit). `tools/cad/arm01_capture.json` is the export's capture pose and link placements, which `test/arm_stack/test_fk.py` checks the URDF against. `arm01.ros2_control.xacro` adds the ros2_control block.
-- `config/arms/arm01.yaml`: the arm's joint config (`control_mode: arm`). `config/calib/arm01/<date>_v<N>.yaml`: calibration versions, append-only, written by the stages.
-- `src/arm_controller.cpp`, `include/.../arm_law.hpp`: the real-time loop as a ros2_control controller. Mode P = CSP target (0x607A) + gravity/friction torque offset (0x60B2); Mode T = CST host PD + feedforward (0x6071). Pinocchio gravity from `robot_description` plus the calibration file, soft limits, torque/velocity clamps, bumpless switching, and a 50 ms watchdog. The arm01 launch configures position holding on startup and timeout; gravity feedforward is enabled after a validated gravity fit is loaded. `~/command` and `~/state` layouts are in `arm_controller.hpp`.
-- `arm_stack/`: Python. `calib/` (stages), `control/` (the same law in Python, trajectories), `hw/` (ArmClient API; `ros_client.py` for the arm), `sim/` (sim backend with injectable errors), `model/` (Pinocchio model + calibration), `pace/` (CMA-ES, replay backend, GP-BO), `log/` (MCAP recorder, exports), `cli.py`.
-
-Tests: `test/test_arm_law.cpp` (gtest) and `test/arm_stack/` (pytest, same law cases in Python, optimizers, ISO 9283, recorder; `test_nomocap.py` runs the plate fit and the cube repeatability in sim; `test_float.py`: float and gravity-check in sim, about 1 min). The sim's operator hooks are `SimArm.apply_external_force` / `apply_external_torque`; its Coulomb + stiction is a velocity-level impulse (sticks below the breakaway, no tanh chatter creeping light joints). The Phase 0 gate (every procedure recovers its injected errors in sim) is `ARM_PHASE0_GATE=1 python3 -m pytest test/arm_stack/test_phase0_gate.py`.
-
-Mock EtherCAT (`test/mock/`): `RmdxMockSlave` is an RMD-X drive as a CiA402 slave (0x6040/0x6041 state machine, CSP/CST, 0x6072, a one-joint model, injectable faults, lost frames), `Cia402DriveMaster` transcribes the upstream `EcCiA402Drive` per-cycle logic (the package is not in the workspace, so it is not linked), and `MockEthercatSystem` is a ros2_control `SystemInterface` over both. `test_mock_slave` tests the drive and master logic; `test_arm_controller_mock` runs the real `ArmController` and `SafeCommandController` against it (enable, fault and reset, CSP/CST switching, the 50 ms watchdog, torque clamps, rejections, the payload block in gravity and in the watchdog fallback). The mock's guesses about the RMD-X are the `RmdxParams` fields marked "guess". `ArmController`'s `drive_feedback` reads the `status_word` (0x6041) and `mode_of_operation` (0x6061) state interfaces, which the PDO template maps and the drive macro declares. The launch turns it on for real hardware and off for `use_mock_hardware` (`mock_components` has neither interface).
-
-Assumptions that need the bench (also in the URDF ledger):
-
-- Zeros and signs are the CAD export's operating coordinates (mapped from its Onshape mates), not encoder readings: `arm commission` measures the initial encoder coordinates and usable limits, `arm zero` supports subsequent jig-based re-zeroing, and hardware `arm bringup` checks small individually confirmed jogs (J3 is mounted inverted, so its `direction` may need to be −1). **q = 0 is the arm stretched out forward**, its worst gravity load, so the model-based calibration stages use `home_pose_rad` in `arm01.yaml` (J1 +90°, everything else 0: the arm hanging straight down from its stand, no base plate), which is also the default jig pose and where `arm rest` and the launch's `go_to_rest` put it.
-- Ranges are the export's operating ROM (J1 ±150, set on the arm 2026-11-23 since J1 has no stop; J2 0..190, J3 ±90, J4 0..130, J5 ±90, J6 ±35, J7 ±90°), not certified stops: J1's stops are unverified, J2's contact onset is at −0.1° and J6's at ±35.1°. `arm limits` finds the real stops, except on J1: CAD found no J1 stop, so `hard_stops: false` in `arm01.yaml` keeps ±150° as its soft limits and `arm limits` never drives it past them (only the cables would stop it).
-- The wrist is a near-parallelogram (output/crank 0.996..1.004): the J6 encoder drives `wrist_pitch` (the output pivot) 1:1, within 0.25° over ±35°; the crank and coupler are mimic joints. The export's `model.py` has the exact loop.
-- Link masses are the export's audited model (provisional actuator masses, solid PLA peg, 178 g harness estimate; moving mass 3.92 kg) until the weighed values land in `link_masses_kg`.
-- The ArmController writes each command's torque clamp to 0x6072 (`max_torque` command interface, `write_max_torque: true` in arm mode), so the drive's own CSP loop is capped too, which matters when `arm limits` pushes into a hard stop. 0x6072 is in the default RxPDO 0x1600 (MyActuator ESI). **0x6072 = 0 is the drive's stall-current limit, not zero torque**, so the controller never writes less than 1% of the joint's `max_torque`.
-- Drive facts from MyActuator's "EtherCAT control protocol V2.0" and ESI `MT-Device_260424.xml` (firmware 26042402):
-  - 0x6071 / 0x6077 / 0x6072 are per mille of the **rated current** (0x6075, mA, read it over SDO), so `effort_nm_per_permille` = Kt x I_rated / 1000 in `config/actuator_models.yaml`. 0x6076 (rated torque) is not implemented.
-  - Drive telemetry: on firmware 26042402+ the generator assigns the vendor TxPDO 0x1A02 instead of 0x1A00. It is 0x1A00 plus 0x2009 motor temperature, 0x200C drive temperature and 0x200A supply voltage, at its default contents, so only 0x1C13 changes. They appear as the `motor_temperature`, `drive_temperature` and `voltage` state interfaces (raw units) on `/dynamic_joint_states`; `scripts/drive_telemetry.py` prints them. `drive_telemetry: false` on a joint row keeps 0x1A00. Not yet run on hardware (2026-11-30).
-  - 0x60B2 (torque offset) is not in the default 0x1600 = [6040, 607A, 60FF, 6071, 6072, 6060, 2FFD]. Arm mode assigns the optional RxPDO 0x1603 = [60B0, 60B1, 60B2] next to it, which needs firmware 26042402 or newer. Older firmware: Mode P has no gravity feedforward.
-  - The CSP/CSV loop gains are 0x2002-0x2008 (REAL32, SDO only). The manuals give neither units nor defaults and the loop is cascaded (position P into velocity PI), not a Nm/rad PD: read them on the bench (`ethercat upload -p <pos> -t float 0x2002 0`) before `mocap-repeat` tunes Kp/Kd. Saving to flash is Controlword 0 -> 0x1000 -> 0 within 3 s with the motor disabled.
-  - Vendor 0x00202008 and product 0 (one generic device for every model), DC AssignActivate 0x0300, minimum cycle 250 us. Read 0x6502 from the drive; the ESI default is odd.
-- The model table uses the V4 "-E" datasheets (X4-10, X4-36, X6-60). The V4.1 "-L" successors of the X4s have different torque and current: check the labels. The X4-10 ratio (12.5 in the table, 12.6 in the user manual, 1:13 on the label), the X4s' counts_per_rev (131072 assumed for the 18-bit output encoder) and the X4s' Kt (the datasheet Kt disagrees with rated torque / rated current) are marked "verify".
-- Two sets of limits per joint (`config/arms/arm01.yaml`). The RT controller's clamps `rt_max_torque_nm` / `rt_max_vel_rad_s` are the datasheet ratings (2026-11-24: shoulders 20 Nm / 16 rad/s, J3 and J5 10.5 Nm / 8.7 rad/s, elbow 15 Nm / 8.7 rad/s, wrist 4 Nm / 24.9 rad/s). The procedure limits `max_torque_nm` / `max_vel_rad_s` keep the bring-up values that every stage and operator mode scales from. The arm_stack clients send `max_torque_nm` as the clamp of any command without one, so the stages behave as before. The Orin streams, `~/goto` (`arm goto`, `arm wave`), the watchdog fallback and `arm impedance` get the ratings. The RT velocity clamp is also the CSP rate limit, so a streamed target that jumps now moves the joint at up to its rated speed. The 0x6072 startup default stays at 1.2x the procedure limit until the controller writes its clamp each cycle.
-- **Point-to-point moves** (Mode P, controller-planned path at `--speed`, default 0.25 rad/s, then holds): `arm goto J1..J7` (deg), `arm goto-xyz X Y Z` (m, tool0 position only, wrist kept where it is if possible), `arm goto-pose X Y Z ROLL PITCH YAW` (m, deg; tool0 position and orientation, fixed-axis RPY in base_link as in URDF, R = Rz(yaw) Ry(pitch) Rx(roll)). `arm goto-pose` with no numbers prints the current tool pose. IK starts from the current pose (nearest solution, multistart fallback) and refuses goals off by more than 1 mm / 0.5 deg, past a soft limit or in a keep-out zone. The path is joint-interpolated, so the tool is not on a straight line between the ends. RPY is ambiguous near pitch = ±90 deg.
-- **CSP contact backstop** (`csp_torque_margin_nm` per joint, `csp_yield_rad`, `csp_recover_speed`). Mode T (impedance) is compliant by itself. Mode P is a stiff drive position loop, so in Mode P any command with no torque clamp (the Orin streams, `~/goto`, the startup and timeout hold) caps 0x6072 at the feedforward the joint needs (|gravity + friction + tau_ff|) plus the margin, never above the rating. A collision then pushes with at most the margin beyond holding the arm up.
-  - **Margins:** 0.5 x `rt_max_torque_nm` (10 Nm shoulders, 5.25 / 7.5 Nm J3-J5, 2 Nm wrist). Real moves on arm01 used at most 1-3 Nm beyond the feedforward (99th percentile 0.6-1.8 Nm). A calibrated sim arm used at most 3.3 Nm beyond it at 2.2 rad/s, so normal motion never reaches the cap.
-  - **Give way:** a joint at the cap (measured torque >= 0.8 x cap) and pushed more than `csp_yield_rad` (3 deg) off its target takes the target with it. With a bare cap, a joint shoved far stored that error, and on release the drive slammed it back (18-33 rad/s in sim). With the give-way, it walks back at `csp_recover_speed` (0.5 rad/s). Normal tracking lag is under 1 deg on arm01 and never at the cap, so it does not trigger.
-  - **Limits:** commands with an explicit clamp (every arm_stack procedure, stop searches) keep theirs. The backstop is off without a gravity model, since the feedforward must carry the arm, and it relies on a good gravity fit: a bad fit eats into the margin. 0x6072 is symmetric, so pushing *with* gravity, it allows up to 2 |g| + margin.
-  - **Status:** checked in sim, untested on the arm.
-- The PACE stage fits with a per-joint replay backend by default. The Isaac Lab backend is disabled (commented out in `arm_stack/pace/backend.py` and `calib/pace.py`, its test skipped; sim work moved to MuJoCo). Its code is still in `arm_stack/pace/isaac_backend.py` and `tools/isaac/`. Each chirp stops below its joint's servo resonance (about 5 Hz on the shoulders) because the per-joint replay cannot follow the coupled arm above it, and PACE uses the drives' CSP gains from `drive_gains` in the joint config (read them over SDO) rather than fitting them. With the gains known the replay also simulates the held joints under their CSP loops (coupled replay), and it applies the calibrated `joint_stiffness_nm_per_rad`: the encoder reads the motor side, link angle + tau / k. That is why `arm all` runs plate / mocap-calib before PACE. A joint with no stiffness is replayed rigid (flagged), and its armature and viscous then soak up the compliance. The replay also clips each drive's total torque at `max_torque_nm` (0x6072), which a shoulder chirp near its servo resonance reaches. Joints whose chirp stays well below the bus rate get the stage 7 latency as their delay instead of fitting it, because delay and armature trade off there.
-- `latency_ms` is the transport delay on the torque channel (0x6071 sent vs 0x6077 read, Mode T), not the spec's position cross-correlation, which includes the drive's servo lag (both are logged).
-- The gravity fit's pass threshold has a floor of one 0x6077 count, so low-gravity wrist joints are not failed on quantization.
-- The ROS client re-derives raw counts and per-mille from converted values, until the drive manifest exposes 0x6064/0x6077 as raw state interfaces. The status word is the drive's real 0x6041 (through `~/state`).
+Hardware runs still need a bench01 launch (the arm01 launch is wired to arm01's table).
 
 ---
 
-## Current sensor
+## 11. Real-time setup
 
-`src/current_sensor_node.cpp` (with `src/ads7128.hpp`, a TI ADS7128 I2C ADC driver) polls ACS758 bidirectional current sensors through an ADS7128 on I2C and prints amperes per rail. Seven channels:
+Targets and exit criteria are in [ROADMAP.md](ROADMAP.md) (Phase 0). In short: the laptop runs 250 Hz on a
+non-RT kernel; the Rockchip should run 1 kHz with p99 wake-up well under 1 ms and no missed cycles in 30 min.
 
-`Main_curr`, `Buck24_curr`, `Actuators_curr`, `Act1_curr`, `Act2_curr`, `Act3_curr`, `Act4_curr`.
-
-The node is a standalone ROS 2 node built from `src/current_sensor_node.cpp`. Parameters:
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `i2c_device` | `/dev/i2c-1` | I2C dev node the ADC is on |
-| `i2c_address` | `0x10` | ADS7128 7-bit address |
-| `poll_period_ms` | `100` | ms between sweeps of all channels |
-| `print_raw_counts` | `false` | also print the raw ADC code per channel |
-| `sensor_supply_v` | `3.3` | ACS758 VCC: its sensitivity is ratiometric to it |
-| `sensitivity_mv_per_a_at_5v` | `13.2` | datasheet sensitivity, quoted at VCC = 5 V |
-
-The ACS758's output scales with its supply: 13.2 mV/A at 5 V is 8.71 mV/A on the
-3.3 V sensor rail, and using the 5 V figure there reads 34% low. Zero-current offsets are hardcoded at 2048 counts (VCC/2). Run with `print_raw_counts:=true` with the rails unloaded to read each channel's true zero, then update `kSensors` in `current_sensor_node.cpp`.
+- PREEMPT_RT kernel; `ros2_control_node` with RT priority (`limits.conf`: `rtprio`, `memlock`).
+- Isolate a core for the control loop (`isolcpus=`, `nohz_full=`) and pin the EtherCAT NIC's IRQs to it.
+- DC sync is on (`dc_assign_activate: 0x0300`). Minimum drive cycle is 250 µs.
+- Raise `update_rate` only after checking loop timing and bus stability on that machine.
+- Joint states are published at 50 Hz; controllers read the state interfaces directly.
 
 ---
 
-## Estop / safety layer
+## 12. Hardware facts and assumptions
 
-Software estop and command safety live in `include/wisco_ethercat_ros2_hw/safety_logic.hpp` (`safety::safe_command`, unit-tested pure functions) and `src/safe_command_controller.cpp`. For each joint it:
+**Drives** (MyActuator "EtherCAT control protocol V2.0", ESI `MT-Device_260424.xml`, firmware 26042402):
+- 0x6071 / 0x6077 / 0x6072 are per mille of the **rated current** (0x6075), so `effort_nm_per_permille` = Kt × I_rated / 1000. 0x6076 is not implemented.
+- **0x6072 = 0 is the stall-current limit, not zero torque**, so the controller never writes less than 1 % of a joint's `max_torque`. In CSP the controller writes each command's clamp to 0x6072 every cycle.
+- MIT uses RxPDO 0x1601 (control word, 0x607A, 0x60FF, 0x6071, kp 0x2000, kd 0x2001, 0x6060). It has no 0x6072, so the cap is a fixed SDO `max_torque_permille` (90 % of peak, deliberate; keep it under 3000).
+- Arm mode adds RxPDO 0x1603 = [0x60B0, 0x60B1, 0x60B2] for feedforward (firmware 26042402+; older: no gravity ff in CSP).
+- Telemetry: on 26042402+ the generator assigns TxPDO 0x1A02 (0x1A00 plus motor temperature 0x2009, drive temperature 0x200C, voltage 0x200A); `drive_telemetry: false` on a row keeps 0x1A00.
+- The drive loop gains 0x2002–0x2008 are REAL32, SDO only, cascaded (position P into velocity PI), no units given. All drives run factory values (a `drive_gains:` row would write RAM at startup). Saving to flash: controlword 0 → 0x1000 → 0 within 3 s, motor disabled.
+- Vendor 0x00202008, product 0 for every model; DC AssignActivate 0x0300.
+- Model table uses the V4 "-E" datasheets (X4-10, X4-36, X6-60). The V4.1 "-L" X4s differ. Marked "verify": the X4-10 ratio (12.5 / 12.6 / 1:13 on the label), the X4s' counts per rev (2^17 assumed) and their Kt.
 
-1. **Rejects stale or non-finite commands** — if the command isn't fresh, or command / position isn't finite, it falls back to the hold command (0 in velocity mode; damping `-damping × velocity`, clamped, in effort mode — never pushes the joint).
-2. **Clamps** the command to `max_command` (rad/s in velocity, Nm in effort).
-3. **Scales by distance to the soft limit** — linear falloff from 1.0 to 0.0 over the limit margin, so the command reaches exactly 0 at the limit.
-4. **Damps outward motion past a limit** in effort mode (subtracts `damping × velocity` when the joint is beyond the limit and still moving outward).
+**Limits.** Two sets per joint in `arm01.yaml`: the RT clamps (`rt_max_torque_nm`, `rt_max_vel_rad_s`; torque at
+90 % of peak since the 2026-11-28 load test via `use_peak_torque_limit`) and the procedure limits (`max_torque_nm`,
+`max_vel_rad_s`), which every stage and operator mode scales from. Loading refuses values above the datasheet.
+The `csp_torque_margin_nm` backstop is set equal to the RT clamp on purpose.
 
-The `SafeCommandController` ros2_control plugin wraps this for the command interface, so a lost publisher, a bad value, or a joint at its limit all result in a safe stop or damp rather than an unbounded command.
+**Model and coordinates.** Zeros, signs and ranges are the CAD export's operating coordinates, corrected by
+calibration. q = 0 is the arm stretched forward (worst gravity load); `home_pose_rad` (J1 +90°, others 0) is the
+hanging rest. Ranges: J1 ±150 (no hard stop), J2 0..190 (real lower stop ~−6°, see v26), J3 ±90, J4 0..130, J5 ±90,
+J6 ±35, J7 ±90°. The wrist is a near-parallelogram: J6's encoder drives `wrist_pitch` 1:1 within 0.25°; crank and
+coupler are mimic joints. Link masses are the export's audited model (moving mass 3.92 kg) until weighed.
+J3 is mounted inverted. J5 and J6 directions were flipped in v18 (2026-11-27); joint-angle poses saved before that
+are mirrored on J5/J6.
 
----
-
-## Operation Mode Note
-
-The servo configurations (`config/rmd_*.yaml`) are currently set to Cyclic Synchronous Velocity (CSV, mode of operation 9) for development and testing. The final robot uses MIT (mode 5) for every joint; see [Design rule: one control stack](#design-rule-one-control-stack). The CST steps below are the older single-motor bench plan.
-
-Before moving to CST in the final implementation, apply all of the following:
-
-1. **Motor configs** (`config/rmd_*.yaml` — all 4 files)
-
-   ```yaml
-   # SDO: set drive mode at startup
-   sdo:
-     - {index: 0x6060, sub_index: 0, type: int8, value: 10}  # CST
-
-   # RPDO: command torque on 0x6071, disable velocity on 0x60ff
-   rpdo:
-     - index: 0x1600
-       channels:
-         - {index: 0x6040, sub_index: 0, type: uint16, default: 0}
-         - {index: 0x607a, sub_index: 0, type: int32, default: 0}
-         - {index: 0x60ff, sub_index: 0, type: int32, default: 0}  # No command interface (CSV target velocity)
-         - {index: 0x6071, sub_index: 0, type: int16, command_interface: effort, factor: <motor_factor>, default: 0}  # Target torque
-         - {index: 0x6072, sub_index: 0, type: int16, default: 1000}
-         - {index: 0x6060, sub_index: 0, type: int8, command_interface: mode_of_operation, default: 10}  # CST
-         - {index: 0x2ffd, sub_index: 0, type: uint8, default: 0}
-   ```
-
-   Use the motor-specific factor for effort (e.g., 66.667 for x4_10, 28.05 for x4_36, 25.397 for x6_60, 22.222 for x8_120).
-
-2. **URDF** (`urdf/test_bench.urdf.xacro`)
-
-   ```xml
-   <!-- Top of file: disable velocity, enable effort -->
-   <xacro:property name="effort_map" value="enabled"/>
-   <xacro:property name="velocity_map" value="disabled"/>
-   <xacro:property name="yaml_map" value="disabled"/>
-   ```
-
-   The `actuator_joint` macro already conditionally exposes effort when `effort_map != 'disabled'`.
-
-3. **Controllers** (`config/controllers.yaml`)
-
-   ```yaml
-   controller_manager:
-     ros__parameters:
-       update_rate: 100  # or 1000 with PREEMPT_RT
-
-       joint_state_broadcaster:
-         type: joint_state_broadcaster/JointStateBroadcaster
-
-       effort_controller:
-         type: effort_controllers/JointGroupEffortController
-   ```
-
-4. **Launch file** (`launch/test_bench.launch.py`)
-
-   ```python
-   # Spawn effort_controller, not velocity_controller
-   Node(
-       package='controller_manager',
-       executable='spawner',
-       arguments=['effort_controller', '--controller-manager', '/controller_manager'],
-   ),
-   ```
-
-   The dynamic joint injection already targets `effort_controller` (see `generate_launch_description()`).
-
-5. **Topic / API**
-
-   - Torque commands go to `/effort_controller/commands` (`std_msgs/Float64MultiArray`)
-   - The `example_ros_node` C++ API already subscribes to this topic and holds the latest torque commands
-   - `multiple_act_command.py` (legacy) publishes torque waveforms to this topic
-
-6. **Verify**
-
-   ```bash
-   # Build and launch
-   colcon build --symlink-install && source install/setup.bash
-   ros2 launch wisco_ethercat_ros2_hw test_bench.launch.py
-
-   # Check drive mode in joint_states
-   ros2 topic echo /joint_states | grep mode_of_operation  # should show 10
-
-   # Verify effort_controller is active
-   ros2 control list_controllers
-   ```
-
-   Estimated effort: ~15 minutes for a clean switch if all files are updated together. The main risk is forgetting one of the 4 motor configs or the URDF property — use the checklist above.
-
-To add/update actuators in use:
-
-- `test_bench.launch.py`: update the actuator list
-- `controllers.yaml`: update the joint list
-- launch `multiple_act_command` and adjust override params
+**Current sensor.** `current_sensor_node` polls seven ACS758 sensors (`Main_curr`, `Buck24_curr`, `Actuators_curr`,
+`Act1..4_curr`) through a TI ADS7128 on I2C (`i2c_device` `/dev/i2c-1`, `i2c_address` 0x10, `poll_period_ms` 100,
+`print_raw_counts`). The ACS758 is ratiometric: 13.2 mV/A at 5 V is 8.71 mV/A on the 3.3 V rail
+(`sensor_supply_v`, `sensitivity_mv_per_a_at_5v`). Zero offsets are hardcoded at 2048 counts: read the true zeros
+with `print_raw_counts:=true` on unloaded rails and update `kSensors`.
 
 ---
 
-## Demo Scripts
+## 13. Tests and simulation
 
-The package includes helper scripts to test actuator response without launching the full stack:
+| Test | Runs |
+|---|---|
+| `test/test_arm_law.cpp`, `test_safety_logic.cpp`, `test_gravity_parity.cpp`, `test_pp_*.cpp` | gtest, `colcon test` |
+| `test/test_mock_slave.cpp`, `test_arm_controller_mock.cpp` | The real `ArmController` and `SafeCommandController` against mock EtherCAT drives (enable, fault and reset, mode switching, watchdog, clamps, payload) |
+| `test/arm_stack/` | pytest: the law in Python, IK, FK against the CAD capture, optimizers, ISO 9283, recorder, plate and cube without mocap, float and gravity-check in sim (~1 min) |
+| `ARM_PHASE0_GATE=1 python3 -m pytest test/arm_stack/test_phase0_gate.py` | Every procedure recovers its injected errors in sim |
+| `python3 test/arm_node/acceptance.py` | arm node against a stand-in controller (launch stopped, ~4 min) |
+| `arm all --sim --quick --fresh` | Every calibration stage on one sim arm |
 
-| Script | Mode | What it does |
-|---|---|---|
-| `arm` | — | Calibration / bring-up CLI (`arm_stack.cli`) |
-| `multi_velocity_cmd.py` | velocity | CSV velocity wave controller (current default, publishes to `/velocity_controller/commands`). Swings each joint around its start position (position tracking, so no drift), amplitude capped by the limits |
-| `multiple_act_command.py` | effort | Legacy torque pulse tester for many motors (for CST mode, publishes to `/effort_controller/commands`). Feedforward torque wave sized from each joint's `k_stiction` |
-| `example_torque_command_ros_node.py` | effort | Legacy single-motor torque stiction breaker (deprecated). Pulses one joint (`-p joint:=...`) to break stiction |
-| `example_ros_node` (C++) | n/a | Minimal ROS API awaiting torque commands on `/effort_controller/commands` (preparation for CST) |
-| `bringup_check.py` | velocity | Wiring and direction check |
-| `check_urdf.py` | offline | URDF symmetry and actuator-limit check |
-| `current_sensor_node` | — | ADS7128 + ACS758 current readout (see Current sensor above) |
+**Mock EtherCAT** (`test/mock/`): `RmdxMockSlave` is an RMD-X drive as a CiA402 slave (state machine, CSP/CST,
+0x6072, a one-joint model, injectable faults, lost frames); `Cia402DriveMaster` transcribes the upstream per-cycle
+logic; `MockEthercatSystem` is a ros2_control `SystemInterface` over both. Its guesses about the drive are the
+`RmdxParams` fields marked "guess".
 
-The scripts read the joint list and limits from the running controller, so they always agree with what it will enforce. They publish zeros on exit; the controller's timeout stops the joints anyway if a script dies.
+**Sim arm** (`arm_stack/sim/`): Pinocchio + numpy, with injectable calibration errors and an operator who can push
+the tool (`apply_external_force`). Coulomb and stiction are a velocity-level impulse. The Isaac Lab PACE backend is
+disabled (code kept in `arm_stack/pace/isaac_backend.py`, `tools/isaac/`); sim work moved to MuJoCo
+(`wisco_mujoco`).
 
-You can also run scripts manually in a separate terminal:
-
-```bash
-# CSV velocity wave (current default)
-ros2 run wisco_ethercat_ros2_hw multi_velocity_cmd.py
-
-# Legacy torque pulse tester (for CST mode)
-ros2 run wisco_ethercat_ros2_hw multiple_act_command.py
-
-# Command torque manually (for example_torque_command_ros_node.py only)
-ros2 topic pub /effort_controller/commands std_msgs/msg/Float64MultiArray "{data: [0.5]}"
-```
+**Offline tools:** `tools/workspace_map.py` (reachability), `tools/ik_benchmark.py`, `tools/check_model_pinocchio.py`.
+Their outputs go under ignored `build/analysis/`.
 
 ---
 
-## Known open items (need the bench, CAD or datasheet)
+## 14. Open items
 
-- Torque scale (`effort_nm_per_permille`) for X4-10 and X4-36 implies more than the rated torque at 1000 ‰; measure Kt and fix. Effort readings and CST commands are suspect until then.
-- URDF: the right arm was exported in a different pose (elbow, forearm and wrist axes do not mirror the left), left/right wrist pitch effort and velocity disagree, and the shoulder effort/velocity limits do not match the X4-10s wired there. See `check_urdf.py`.
-- Whether 0x6064 reports the output-side or motor-side encoder (the scale factors assume output side, 2^17 counts per output revolution).
+1. **Run arm node on the arm** (phases 1–2), bare then with 5 lb.
+2. **Sim parity:** MuJoCo should run this exact law (PD, feedforward, caps, rate limit) plus a fitted actuator model, so a policy trained in sim sees the real controller (ROADMAP Phases 1–2).
+3. `arm float` and `arm impedance` still send their own friction help instead of the shared load-dependent model.
+4. **J6:** measured torque at a repeated pose varies by 0.3–0.4 Nm while J7 (same motor) repeats to 0.006 Nm. Suspect play or friction in the crank-and-rod wrist linkage; check by hand with the drives off.
+5. **J5** sticks ~100 ms at stroke starts; friction rises past ±60° (bare too, likely cable twist).
+6. **J7** stopped delivering more than ~2 Nm after long loaded runs; cause unknown.
+7. **kt** has never been measured on the arm; the X4 torque scales imply more than rated torque at 1000 ‰.
+8. Whether 0x6064 reports the output-side encoder (the scale factors assume it).
+9. `tool0` is still the old peg tip.
+10. The URDF's right arm (for the full robot) was exported in a different pose; see `check_urdf.py`.
 
 ---
 
-## Debugging
+## 15. Which one do I want?
 
-Open a second (sourced) terminal while the launch file is running to inspect the real-time loop:
+| I want to... | Run |
+|---|---|
+| Power up and hold | `arm01.launch.py` |
+| Put it back to rest | `arm rest` |
+| Send it to joint angles / a point / a pose | `arm goto` / `arm goto-xyz` / `arm goto-pose` |
+| ... smoothly and compliant | the same with `--mode T --speed 0.6` |
+| Move it by hand with gravity comp | `arm float` |
+| Make it springy around a pose | `arm impedance` |
+| Test every joint, or under load | `arm joint-test` (§5) |
+| Watch torques live | `arm torques` in its own terminal |
+| See angles while moving it by hand, motors off | `arm telemetry --cyclic` (launch stopped) |
+| Check who has the arm, or why it stopped | `ros2 topic echo /arm_node/status` |
+| Teleop / mirror in MIT | `mj teleop --mirror --mirror-mode T` (`wisco_mujoco`) |
+| Drive it from code | `/arm_controller/joint_position` or `~/joint_torque` at ≥ 50 Hz |
+| Poke it with a torque pulse | `orin_tester.py`, then `t J n` |
+| Measure a load | `arm payload --name N` |
+| Check the gravity model | `arm gravity-check` |
+| Measure repeatability | `arm repeat --indicators --approach both` (add `--mode T` for MIT) |
+| Re-zero against the stops | `arm autocal --stop-zero` (CSP launch) |
+| Check one actuator | `test_bench.launch.py control_mode:=...` or the bench01 rig |
 
-- `ros2 topic list` (some of these you must be sudo)
-- `ros2 topic echo /joint_states` — stream live motor telemetry (pos/vel/effort)
-- `ros2 topic hz /joint_states` — publish rate, min/max latency, and standard deviation
-- `ros2 control list_controllers` / `ros2 control list_hardware_interfaces`
-- `ethercat slaves` — every drive is in PREOP/OP and the count matches the table
-- `ethercat domains` — for 3 actuators it should say `Domain0: LogBaseAddr 0x00000000, Size 96, WorkingCounter 9/9`
-- `ros2 run wisco_ethercat_ros2_hw arm status` — latest calibration version and contents
+---
 
-[ICube ethercat_driver_ros2]: https://github.com/ICube-Robotics/ethercat_driver_ros2
+## 16. Debugging
 
-Hardware calibration
-Skip autocal and arm all.
-1. Terminal 1 — support the arm and start passive commissioning. Stop the arm launch, disable the drives, and leave the drive electronics powered. Commissioning requires an idle EtherCAT master and exactly seven responding drives.
-```
-   cd ~/Code/wisco_ws
-   source install/setup.bash
-   ros2 run wisco_ethercat_ros2_hw arm commission --write-config
-   ```
-2. Measure each joint in the model’s angle convention. Identify model zero and the positive direction for the named joint. Support the other joints and move only the named one.
-   - Place the joint at angle A, let the whole arm settle, and enter the measured angle in degrees. Repeat at B. Choose two angles you can read accurately over a wide, comfortable span. 5° is the minimum.
-   - Return to A and let the arm settle before pressing Enter. The repeat reading must agree within 0.2°.
-   - Move to the lower usable endpoint, then the upper, following the prompts. Leave mechanical and cable clearance at both ends. The software takes another 3° off each end.
-   - Return the joint to a supported pose inside the printed software limits and press Enter. Repeat for all seven joints.
-   Wait for Saved measured calibration before continuing. A successful run preserves the v1 calibration file, writes a new active version, and updates the joint table’s measured directions and encoder scales. If commissioning exits before saving, rerun it from the first joint.
-3. Terminal 1 — start powered holding. Keep the arm supported and inside the commissioned limits during startup. Leave this launch running.
-   ros2 launch wisco_ethercat_ros2_hw arm01.launch.py enable_motion:=true
-4. Terminal 2 — verify the small jogs.
-   cd ~/Code/wisco_ws
-   source install/setup.bash
-   ros2 run wisco_ethercat_ros2_hw arm bringup
-   Before each jog, read the joint name and signed angle. Confirm yes only if that joint alone moves in the expected physical direction and returns. Each jog is at most 3°. After the seventh jog, wait for the 10-second hold check and PASS. Stop here if a jog or the hold check fails.
-5. Terminal 2 — check physical angles and model zero. Have the angle reference ready and clear the whole arm’s travel area before submitting the command. The arm starts moving toward home before the first measurement prompt.
-   ros2 run wisco_ethercat_ros2_hw arm indicator
-   For each joint, record both the commanded angle and the external reading at each prompt. The test commands a step of up to 90° and requires the measured step to agree within 0.5°. After the readings, expect a move to a gravity-test pose, a sweep that can move several joints together by up to 2° each way, and a return home. A failed angle check does not automatically stop subsequent motion.
-Completion criterion: Require indicator to report PASS and review the individual readings for a consistent offset from the commanded angles. For example, readings of 4° and 94° at commands of 0° and 90° pass the step check but show a 4° model-zero offset. Resolve any such offset before accepting the physical calibration. Torque calibration, gravity fitting, and final validation come later.
+With a launch running, in a second sourced terminal:
 
-       
+- `ros2 topic echo /joint_states`, `ros2 topic hz /joint_states`
+- `ros2 control list_controllers`, `ros2 control list_hardware_interfaces`
+- `ethercat slaves`: every drive in PREOP/OP, count matches the table
+- `ethercat domains`: the working counter should be complete (e.g. `9/9` for 3 drives)
+- `arm status`, `arm torques`, `ros2 topic echo /arm_node/status`
+- Session logs in `~/arm_logs/`

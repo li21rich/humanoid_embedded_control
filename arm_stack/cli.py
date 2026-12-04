@@ -118,7 +118,19 @@ def build_model(arm, calibration) -> ArmModel:
     return model
 
 
+ACCEL_FF_CAP_FRACTION = 0.25   # accel feedforward cap, of each joint's rt_max_torque_nm
+
+
 def make_client(args, arm, calibration):
+    client = _make_client(args, arm, calibration)
+    if not getattr(args, 'no_accel_ff', False):
+        # move_to adds M(q) qdd of its path to tau_ff (control/motion.py accel_torque)
+        client.accel_ff_model = build_model(arm, calibration)
+        client.accel_ff_cap = ACCEL_FF_CAP_FRACTION * np.array([j.rt_max_torque_nm for j in arm.joints], float)
+    return client
+
+
+def _make_client(args, arm, calibration):
     if args.sim:
         from .sim.arm_sim import SimArm, SimErrors
         # each actuator serial gets its own unit-to-unit errors
@@ -208,11 +220,16 @@ def go_to_rest(arm, calibration, client) -> int:
         route = keep_out_route(arm.keep_out, q, home)
         if len(route) > 1:
             print('  via %s deg (round the keep-out)' % np.round(route[0] / DEG, 1).tolist())
-        client.send(Command(mode='P', q=q, gravity_ff=REST_GRAVITY_FF, ignore_soft_limits=True))
+        # MIT (2026-12-02): always keep the gravity feedforward. The hold before this move
+        # includes it and kp is all that holds the arm, so dropping it here dropped the
+        # arm by gravity / kp in one cycle (bare J2 from 45 deg: 2.6 deg behind the whole
+        # way down; ~15 deg with the 5 lb at reach). REST_GRAVITY_FF is the CSP rule.
+        gff = REST_GRAVITY_FF or bool(getattr(client, 'mit', False))
+        client.send(Command(mode='P', q=q, gravity_ff=gff, ignore_soft_limits=True))
         start = None
         for k, goal in enumerate(route):
             move_to(client, goal, max_speed=REST_SPEED, settle=0.5 if k == len(route) - 1 else 0.0,
-                    gravity_ff=REST_GRAVITY_FF, ignore_soft_limits=True, q_start=start)
+                    gravity_ff=gff, ignore_soft_limits=True, q_start=start)
             start = goal
         print('At rest; the controller keeps holding.')
         return 0
@@ -482,9 +499,10 @@ def main(argv=None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('stage', choices=[s for s, _ in STAGES] + ['gravity-check', 'payload', 'float', 'impedance', 'all', 'rig', 'status',
                                                                'export', 'commission', 'autocal', 'reference', 'telemetry', 'rest', 'goto', 'goto-xyz', 'goto-pose', 'wave', 'joint-test', 'show', 'torques',
-                                                               'guard', 'reset-faults'])
+                                                               'guard', 'reset-faults', 'node'])
     p.add_argument('paths', nargs='*', help='export: kind and files; goto, impedance, repeat: J1..J7 (deg); goto-xyz: X Y Z (m, base frame); goto-pose: X Y Z (m) ROLL PITCH YAW (deg, base frame)')
     p.add_argument('--swing-s', type=float, default=0.6, help='wave: seconds per side-to-side swing')
+    p.add_argument('--no-startup-rest', action='store_true', help='node: hold where the arm is at start')
     p.add_argument('--show-scale', type=float, default=None, help='show: speed, fraction of normal (0.1..1)')
     p.add_argument('--waves', type=int, default=3, help='wave: number of waves')
     p.add_argument('--speed', type=float, default=None, help='goto, goto-xyz, goto-pose, impedance: peak joint speed, rad/s (default 0.25)')
@@ -501,6 +519,11 @@ def main(argv=None) -> int:
     p.add_argument('--sim', action='store_true', help='run on the sim backend')
     p.add_argument('--quick', action='store_true', help='fewer poses and cycles (smoke runs)')
     p.add_argument('--fit-masses', action='store_true', help='gravity: fit masses and centers of mass together')
+    p.add_argument('--fit-kt', action='store_true',
+                   help='gravity --fit-masses: also fit a torque scale per loaded joint, written as its Kt')
+    p.add_argument('--prior-data', nargs='+', default=None,
+                   help='gravity: earlier runs (arm_logs/gravity_*.yaml) whose poses join the fit; held-out '
+                        'poses stay this run\'s')
     p.add_argument('--soak-s', type=float, default=None, help='bringup: seconds to check position holding')
     stops = p.add_mutually_exclusive_group()
     stops.add_argument('--record-sweep', action='store_true', help='autocal: record a relative joint sweep to CSV')
@@ -576,7 +599,10 @@ def main(argv=None) -> int:
                         '(default both); with --rom-frac 1.0, pos goes to the upper soft limit')
     p.add_argument('--trip-deg', type=float, default=None,
                    help='joint-test: trip on this tracking error and on any other joint moving this far, deg '
-                        '(default 2 tracking, 1 other joints); a load test lets the held joints give a little')
+                        '(default 2 tracking, 1 other joints); a load test lets the held joints give a little. '
+                        'node: trip when a joint stays this far behind its commanded target (default 5)')
+    p.add_argument('--no-accel-ff', action='store_true',
+                   help='moves: leave out the path-acceleration feedforward M(q) qdd (control/motion.py)')
     p.add_argument('--rt-clamp', action='store_true',
                    help='goto, goto-xyz, goto-pose, joint-test, rest, show: clamp to the RT limits (rt_max_torque_nm in the arm config) '
                         'instead of the procedure limits, and keep the '
@@ -704,6 +730,11 @@ def main(argv=None) -> int:
             j.max_torque_nm = j.rt_max_torque_nm
         print('--rt-clamp: torque clamps %s Nm; rest keeps gravity feedforward' % (
             [round(j.max_torque_nm, 1) for j in arm.joints]))
+    if args.stage == 'joint-test' and args.payload is not None and not args.rt_clamp:
+        # the procedure clamps (J1/J2 12 Nm) cannot stop a jogged load: 2026-12-01, 5 lb,
+        # J1 overran its 61 deg jog end to 40 deg and hit a laptop
+        p.error('joint-test --payload needs --rt-clamp: the procedure torque clamps (max_torque_nm) '
+                'are too low to stop a loaded arm')
     if args.rom_frac is not None and (args.stage != 'joint-test' or not 0 < args.rom_frac <= 1):
         p.error('--rom-frac applies to joint-test, 0 < F <= 1')
     if args.side is not None and args.stage != 'joint-test':
@@ -740,6 +771,16 @@ def main(argv=None) -> int:
     if calibration.get('version') in (None, 0) and not args.sim and args.stage not in (
             'bringup', 'indicator', 'zero', 'all', 'rig'):
         print('warning: no calibration file yet for %s; run arm bringup and arm zero first' % arm.arm)
+    if args.stage == 'node':
+        if args.sim:
+            p.error('arm node runs with the arm launch (it is started by arm01.launch.py)')
+        from .hw import arm_node
+        meta = {'arm': arm.arm, 'joint_names': arm.names, 'calibration_version': calibration.get('version') or 0,
+                'calibration_hash': calibration_hash(store.latest_path()), 'joint_config_hash': arm.hash(),
+                'git_sha': git_sha(), 'operator': args.operator or getpass.getuser(), 'actuator_serial': store.serial,
+                'actuator_models': [j.model for j in arm.joints], 'kind': 'arm node session',
+                'started': dt.datetime.now().isoformat(timespec='seconds')}
+        return arm_node.run(args, arm, calibration, meta)
     if args.stage == 'rest' and not args.sim:
         from .hw.ros_client import RosArmClient
         # started with the launch: the drives can take a minute to reach OP
@@ -791,7 +832,8 @@ def main(argv=None) -> int:
     extra = {}
     if args.stage == 'gravity':
         extra = {'fit_masses': args.fit_masses, 'fit_tool': args.fit_tool, 'from_data': args.from_data,
-                 'static': args.static, 'n_fit': args.fit_poses, 'n_test': args.test_poses}
+                 'static': args.static, 'n_fit': args.fit_poses, 'n_test': args.test_poses,
+                 'fit_kt': args.fit_kt, 'prior_data': args.prior_data}
     elif args.stage == 'bringup' and args.soak_s is not None:
         if args.soak_s < 0:
             p.error('--soak-s must be nonnegative')

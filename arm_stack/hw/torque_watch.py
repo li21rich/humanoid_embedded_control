@@ -11,7 +11,7 @@ datasheet continuous rating as dashed lines (`--png OUT.png` saves the plot inst
 
 Columns, per joint:
   q          joint angle, deg
-  err        target - actual, deg (CSP; 0 in Mode T, where the target is the joint)
+  err        target - actual, deg (the CSP target, or the MIT spring's q*)
   tau        measured torque (0x6077), Nm
   ff/cmd     what we sent: the CSP torque offset 0x60B2 (gravity + payload + kick),
              or the Mode T torque
@@ -101,7 +101,7 @@ class _Watch:
             s['ff'] = s['offset']
         else:
             s['ff'] = s['tau_out']
-        s['err'] = s['q_target'] - s['q'] if s['mode'] == 'P' else np.zeros(n)
+        s['err'] = s['q_target'] - s['q']
         return s
 
     def update(self, s):
@@ -185,6 +185,62 @@ def _read_log(path):
     return col, modes
 
 
+# Stutter, over the cycles where a joint's target moves (|target speed| >= MOVING_RAD_S,
+# every drive enabled, no fallback). Comparable across CSP and MIT logs:
+#   err p95   |target - q|, deg: how far behind/ahead the joint runs
+#   stuck %   cycles the joint moves at under STUCK_FRACTION of the target's speed
+#             (speed from q over SPEED_WINDOW_S, not the drive's 0x606C reading)
+#   ripple    RMS of (target - q) in about RIPPLE_HZ, deg: the shake on top of the lag
+#             (2026-11-24 CSP gotos: 0.05-0.07 deg at 5-15 Hz)
+MOVING_RAD_S = 0.05
+STUCK_FRACTION = 0.25
+SPEED_WINDOW_S = 0.02
+RIPPLE_HZ = (3.0, 30.0)
+
+
+def _boxcar(x, n):
+    n = max(1, int(n))
+    if n == 1:
+        return x.copy()
+    c = np.cumsum(np.insert(np.nan_to_num(x), 0, 0.0))
+    y = (c[n:] - c[:-n]) / n
+    pad = n - 1
+    return np.concatenate([np.full(pad // 2, y[0]), y, np.full(pad - pad // 2, y[-1])])
+
+
+def stutter_summary(arm, col, t, modes):
+    dt = float(np.median(np.diff(t))) if len(t) > 2 else 0.004
+    ok = (col['fallback'] == 0) if 'fallback' in col else np.ones(len(t), bool)
+    for i in range(arm.n):
+        sw = col.get('J%d_status' % (i + 1))
+        if sw is not None:
+            ok &= np.isfinite(sw) & ((np.nan_to_num(sw).astype(int) & 0x6F) == 0x27)
+    w = max(1, int(round(SPEED_WINDOW_S / dt / 2)))
+    print('')
+    print('stutter while the target moves (|target speed| >= %.2f rad/s; mode %s):' % (
+        MOVING_RAD_S, '/'.join(sorted(set(modes))) + (' MIT' if np.nanmax(col.get('mit', [0])) > 0 else ' CSP')))
+    print(' J  joint             moving s   err p95 deg   stuck %%   ripple deg rms (%g-%g Hz)' % RIPPLE_HZ)
+    for i, j in enumerate(arm.joints):
+        q = np.radians(col['J%d_q_deg' % (i + 1)])
+        tgt = np.radians(col['J%d_target_deg' % (i + 1)])
+        v_t = np.zeros_like(tgt)
+        v_q = np.zeros_like(q)
+        v_t[w:-w] = (tgt[2 * w:] - tgt[:-2 * w]) / (2 * w * dt)
+        v_q[w:-w] = (q[2 * w:] - q[:-2 * w]) / (2 * w * dt)
+        moving = ok & (np.abs(v_t) >= MOVING_RAD_S)
+        moving[:w] = moving[-w:] = False
+        if moving.sum() * dt < 0.5:
+            print('J%d  %-16s %8.1f   (target barely moves)' % (i + 1, j.name, moving.sum() * dt))
+            continue
+        err = np.degrees(tgt - q)
+        # band-pass: minus a 1/f_lo boxcar (high-pass), then a 1/f_hi boxcar (low-pass)
+        band = _boxcar(err - _boxcar(err, 1.0 / RIPPLE_HZ[0] / dt), 1.0 / RIPPLE_HZ[1] / dt)
+        stuck = np.abs(v_q[moving]) < STUCK_FRACTION * np.abs(v_t[moving])
+        print('J%d  %-16s %8.1f %13.2f %9.1f %12.3f' % (
+            i + 1, j.name, moving.sum() * dt, np.percentile(np.abs(err[moving]), 95),
+            100 * stuck.mean(), np.sqrt(np.mean(band[moving] ** 2))))
+
+
 def plot_log(args, path):
     arm, rated, peak_spec, _ = _joint_specs(args.arm)
     col, modes = _read_log(path)
@@ -207,7 +263,6 @@ def plot_log(args, path):
     for i, j in enumerate(arm.joints):
         tau, cap = col['J%d_tau_nm' % (i + 1)], col['J%d_cap_nm' % (i + 1)]
         err = col['J%d_target_deg' % (i + 1)] - col['J%d_q_deg' % (i + 1)]
-        err = np.where(modes == 'P', err, 0.0)
         k = int(np.nanargmax(np.abs(tau)))
         with np.errstate(invalid='ignore', divide='ignore'):
             pct = np.abs(tau) / np.abs(cap) * 100
@@ -215,6 +270,7 @@ def plot_log(args, path):
             i + 1, j.name, abs(tau[k]), t[k], col['J%d_q_deg' % (i + 1)][k],
             float(np.sum(dt * (np.nan_to_num(np.abs(tau)) > rated[i]))),
             '%.0f' % np.nanmax(pct) if np.any(np.isfinite(pct)) else '-', np.nanmax(np.abs(err))))
+    stutter_summary(arm, col, t, modes)
     import matplotlib
     if args.png:
         matplotlib.use('Agg')
@@ -299,8 +355,11 @@ def run(args):
     def spin():
         try:
             executor.spin()
-        except ExternalShutdownException:
+        except (ExternalShutdownException, rclpy.executors.ShutdownException):
             pass
+        except Exception:   # Ctrl-C shut the context down under a waiting spin: not an error
+            if rclpy.ok():
+                raise
 
     spinner = threading.Thread(target=spin, daemon=True)
     spinner.start()

@@ -301,5 +301,5 @@ def run(args, reader=None):
         atomic_text(arm.path, original)
         raise
     print('\nSaved measured calibration to %s' % path)
-    print('Start arm01.launch.py enable_motion:=true for powered position holding and checks.')
+    print('Start arm01.launch.py (motors on by default) for powered position holding and checks.')
     return 0

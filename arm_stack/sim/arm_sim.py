@@ -217,6 +217,8 @@ class SimArm(ArmClient):
     # ------------------------------------------------------------------ commands
     def send(self, cmd: Command) -> None:
         cmd = with_procedure_clamp(cmd, self.arm)
+        if cmd.payload is not None:       # what the controller now holds (motion.accel_torque)
+            self.accel_ff_payload = tuple(float(x) for x in cmd.payload) if cmd.payload[0] > 0 else None
         if cmd.mode != self.mode:
             self.events.append({'t': self.t, 'event': 'mode_switch', 'from': self.mode, 'to': cmd.mode})
         self.cmd = cmd

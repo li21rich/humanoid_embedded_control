@@ -1,6 +1,20 @@
-// ArmController: the arm stack's RT loop (spec Mode P / Mode T) as a
-// ros2_control controller. Runs arm_law.hpp every cycle with Pinocchio
+// ArmController: the arm stack's RT loop as a ros2_control controller, with Pinocchio
 // gravity from the robot description plus the calibration file.
+//
+// ONE DRIVE MODE PER SESSION, chosen at launch, never switched at runtime:
+//   * MIT session (parameter mit, launch mit:=true): the product stack. Every command,
+//     goto, stream and hold is the one law, run by the drive in MIT mode (5):
+//       tau = kp (q* - q) + kd (qd* - qd) + [gravity(q, payload) + friction(qd*) + tau_ff]
+//     q* -> 0x607A, qd* -> 0x60FF, kp/kd -> 0x2000/0x2001, the bracket -> 0x6071.
+//     A command without kp/kd (Mode P, ~/goto, ~/joint_position) gets the config
+//     gains; Mode T commands send their own (float: kp = 0). With no live command
+//     (startup, watchdog, a drive dropping out) it holds the last target with the
+//     config gains. See update_mit().
+//   * CSP session (default): bring-up and calibration. Every command is a CSP target
+//     with feedforward; Mode T commands and ~/joint_torque are rejected (there is no
+//     CST any more), the fallback is a CSP hold.
+// The drives start in CSP (0x6060 = 8 by SDO, so an enabled drive holds before the
+// controller is active); an MIT session hands over to mode 5 once, at activation.
 //
 // Topics (Float64MultiArray; layouts are mirrored in arm_stack/hw/ros_client.py):
 //   ~/command (in)   [mode (0 P, 1 T), flags (1 gravity_ff, 2 ignore_soft_limits),
@@ -78,14 +92,16 @@
 // clamps (every arm_stack procedure) are used as they are; Mode T is not capped
 // (impedance is its own compliance).
 //
-// MIT (parameter mit, launch mit:=true): Mode T requests mode 5 instead of CST. Until
-// the drive shows 5 (and on any cycle a soft-limit wall, the velocity damping or a
-// clamp changed the law's PD sum) it gets kp = kd = 0 and the whole torque in 0x6071,
-// i.e. CST in mode 5. Once 5 shows, the PD crossfades into the drive over blend_s:
-// q_d -> 0x607A, qd_d -> 0x60FF, Kp/Kd -> 0x2000/0x2001, gravity + friction + tau_ff
-// -> 0x6071. The MIT RxPDO has no 0x6072, so write_max_torque is off (the drive keeps
-// its SDO cap) and the CSP backstop only detects and yields, on explicit clamps too
-// (the cap is then the command's clamp).
+// MIT session details (update_mit): until a drive shows mode 5 it gets kp = kd = 0,
+// q* = q and the feedforward on both 0x6071 and 0x60B2 (whichever mode it runs that
+// cycle); once 5 shows, its gains ramp in over kMitRampS. Targets are clamped to the
+// soft limits and keep-outs and rate-limited at max_velocity, so a jump in the stream
+// never reaches the drive. The MIT RxPDO has no 0x6072: the drive's cap is the fixed
+// SDO max_torque_permille. The torque budget is enforced on the target instead: a
+// command's torque_clamp bounds the feedforward and leaves the PD at most
+// clamp - |feedforward|; without one, csp_torque_margin (the contact margin) bounds the
+// PD. q* is kept within budget / kp of the joint, so a blocked joint pushes with at most
+// that and its target gives way instead of winding up.
 //
 // Interfaces per joint: command position, effort, torque_offset,
 // mode_of_operation; state position, velocity, effort.
@@ -160,6 +176,17 @@ constexpr double kMinTorqueCapFraction = 0.01;
 constexpr int kResetPulseCycles = 25;
 // CSP backstop give-way: the measured torque must be at least this x the cap
 constexpr double kYieldCapFraction = 0.8;
+// MIT session: a drive's kp/kd ramp in over this long once it shows mode 5
+constexpr double kMitRampS = 0.1;
+// Breakaway (MIT): static friction above the Coulomb feedforward, pushed only while a joint
+// sits behind a moving target. Full at kBreakawayErrRad of target lead; it fades as the
+// joint reaches the target's speed (floor kBreakawayMinSpeed), so it is off mid-stroke,
+// in a hold and at rest. arm01 2026-12-01: J3-J5 needed ~0.5 Nm over Coulomb to start.
+constexpr double kBreakawayErrRad = 0.0026;   // 0.15 deg
+constexpr double kBreakawayMinSpeed = 0.05;   // rad/s
+// MIT session: PD budget floor, as a fraction of the clamp, when the feedforward alone
+// reaches the command's torque clamp (keeps some stiffness)
+constexpr double kMitMinBudgetFraction = 0.1;
 
 class ArmController : public controller_interface::ControllerInterface
 {
@@ -200,6 +227,9 @@ private:
   using StateRef = std::reference_wrapper<hardware_interface::LoanedStateInterface>;
 
   static int64_t steady_now_ns();
+  // MIT session: one cycle of the law for every joint (see the top of this file)
+  void update_mit(const arm::LawCommand * law, bool all_enabled, double dt);
+  std::vector<double> mit_q_;       // MIT session: this cycle's targets before limits (rad)
 
   std::vector<std::string> joints_;
   arm::LawConfig cfg_;
@@ -270,6 +300,11 @@ private:
   bool holding_ = false;
   std::vector<double> q_hold_;
   std::vector<double> kp_cfg_, kd_cfg_;   // config gains for ~/joint_torque holds
+  std::vector<double> breakaway_;
+  // MIT range-end friction (arm01 J5, 2026-12-02): extra Coulomb that grows linearly past
+  // |q| = edge_start_ (rad), edge_k_ Nm/rad, in the direction of the target velocity
+  std::vector<double> edge_start_;
+  std::vector<double> edge_k_;         // Nm, MIT breakaway push per joint (0: off)
   // write_max_torque (parameter, default false): also claims <joint>/max_torque
   // (0x6072) and writes the command's torque clamp there, so the drive's CSP
   // loop cannot exceed it. Needs 0x6072 mapped as a command interface.

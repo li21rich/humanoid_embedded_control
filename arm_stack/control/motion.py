@@ -39,31 +39,81 @@ class Trace:
         return {k: np.array(getattr(self, k)) for k in ('t', 'q_cmd', 'qd_cmd', 'q', 'qd', 'tau', 'permille')}
 
 
-def min_jerk(q0, q1, duration, dt):
+def min_jerk(q0, q1, duration, dt, with_acc=False):
     q0 = np.asarray(q0, float)
     q1 = np.asarray(q1, float)
     n = max(2, int(np.ceil(duration / dt)))
     s = np.linspace(0, 1, n)
     p = 10 * s ** 3 - 15 * s ** 4 + 6 * s ** 5
     v = (30 * s ** 2 - 60 * s ** 3 + 30 * s ** 4) / duration
-    return q0 + np.outer(p, q1 - q0), np.outer(v, q1 - q0)
+    out = (q0 + np.outer(p, q1 - q0), np.outer(v, q1 - q0))
+    if with_acc:
+        a = (60 * s - 180 * s ** 2 + 120 * s ** 3) / duration ** 2
+        out = out + (np.outer(a, q1 - q0),)
+    return out
+
+
+# Acceleration feedforward (arm01, 2026-12-02). The law's feedforward was gravity +
+# friction only, so a path's acceleration torque M(q) qdd came out of the PD spring as
+# lag: with the 5 lb on, J1's inertia is ~0.5 kg m^2 (0.15 bare), a 1 rad/s joint-test
+# stroke accelerates at ~3 rad/s^2, and kp 60 needs ~1.5 deg of error for it (J1
+# tripped at 2.5 deg, 7 deg into the stroke). move_to knows its path's acceleration
+# exactly, so it sends M(q*) qdd* (+ the payload's point mass) in tau_ff, alongside the
+# target it belongs to (the drive applies both 3 cycles late, together). Only smooth
+# paths get it: a finite difference of a velocity step would be a one-cycle kick.
+# Capped per joint (client.accel_ff_cap); off when the client has no model
+# (`--no-accel-ff`) or gravity_ff is off. Motor armature is not modelled: this
+# under-compensates, never over.
+def accel_torque(client, q, qdd) -> Optional[np.ndarray]:
+    model = getattr(client, 'accel_ff_model', None)
+    if model is None:
+        return None
+    qdd = np.asarray(qdd, float)
+    if not np.any(np.abs(qdd) > 1e-6):
+        return None
+    tau = model.mass_matrix(q) @ qdd
+    payload = getattr(client, 'accel_ff_payload', None)
+    if payload is not None and payload[0] > 0:
+        frame = getattr(model, 'tool_frame', 'tool0')
+        r = model.fk(q, frame).rotation @ np.asarray(payload[1:4], float)
+        J = model.jacobian(q, frame)
+        skew = np.array([[0.0, -r[2], r[1]], [r[2], 0.0, -r[0]], [-r[1], r[0], 0.0]])
+        Jp = J[:3] - skew @ J[3:]
+        tau = tau + float(payload[0]) * (Jp.T @ (Jp @ qdd))
+    cap = getattr(client, 'accel_ff_cap', None)
+    if cap is not None:
+        tau = np.clip(tau, -cap, cap)
+    return tau
 
 
 def stream(client: ArmClient, qs, qds, mode='P', trace: Optional[Trace] = None, kp=None, kd=None,
            tau_ff=None, torque_clamp=None, gravity_ff=True, ignore_soft_limits=False,
            friction_ff_gain=1.0,
-           stop: Optional[Callable[[JointState], bool]] = None) -> JointState:
+           stop: Optional[Callable[[JointState], bool]] = None, qdds=None) -> JointState:
     s = client.state()
     # On hardware the samples are paced by the wall clock: after a late wake-up the
     # stream skips to the sample for now (the controller extrapolated along qd through
     # the gap), so the path neither pauses nor falls behind. The last one is always sent.
+    # Each sample goes out moved along its qd to the moment it is sent: the controller
+    # extrapolates from when it arrives, and the loop never wakes on time (sleep +
+    # publish), so an unmoved sample is 0-2 ms old, a target jitter of up to qd * 2 ms
+    # (0.11 deg at 1 rad/s on arm01, 2026-12-01). qds must be the path's velocity.
+    # qdds: the path's acceleration (smooth paths only); adds M(q) qdd to tau_ff.
     realtime = bool(getattr(client, 'realtime', False))
     n = min(len(qs), len(qds))
     t0 = time.monotonic()
     k = 0
     while k < n:
         q, qd = qs[k], qds[k]
-        client.send(Command(mode=mode, q=q, qd=qd, kp=kp, kd=kd, tau_ff=tau_ff,
+        if realtime and k < n - 1:
+            age = min(max(time.monotonic() - t0 - k * client.cmd_dt, 0.0), client.cmd_dt)
+            q = np.asarray(q, float) + np.asarray(qd, float) * age
+        ff = tau_ff
+        if qdds is not None and gravity_ff:
+            acc = accel_torque(client, q, qdds[k])
+            if acc is not None:
+                ff = acc if tau_ff is None else np.asarray(tau_ff, float) + acc
+        client.send(Command(mode=mode, q=q, qd=qd, kp=kp, kd=kd, tau_ff=ff,
                             torque_clamp=torque_clamp, gravity_ff=gravity_ff,
                             ignore_soft_limits=ignore_soft_limits,
                             friction_ff_gain=friction_ff_gain))
@@ -88,7 +138,7 @@ def move_to(client: ArmClient, q_goal, max_speed=0.5, min_time=0.5, settle=0.3, 
     q0 = s.q if q_start is None else np.asarray(q_start, float)
     dist = np.max(np.abs(np.asarray(q_goal) - q0))
     duration = max(min_time, 1.875 * dist / max_speed)   # min-jerk peak speed = 1.875 * avg
-    qs, qds = min_jerk(q0, q_goal, duration, client.cmd_dt)
+    qs, qds, qdds = min_jerk(q0, q_goal, duration, client.cmd_dt, with_acc=True)
     stop = kw.get('stop')
     fired = []
     if stop is not None:
@@ -98,7 +148,7 @@ def move_to(client: ArmClient, q_goal, max_speed=0.5, min_time=0.5, settle=0.3, 
                 return True
             return False
         kw['stop'] = once
-    s = stream(client, qs, qds, mode=mode, trace=trace, **kw)
+    s = stream(client, qs, qds, mode=mode, trace=trace, qdds=qdds, **kw)
     # a stop ends the move: no settle (it would send the goal, far from where the arm stopped)
     if settle > 0 and not fired:
         n = int(settle / client.cmd_dt)

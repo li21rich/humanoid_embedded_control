@@ -63,8 +63,8 @@ def find_stop(ctx, j, direction, home, clamp, reference=None, *, approach=8 * DE
     client, model = ctx.client, ctx.model
     if not getattr(client, 'cyclic_torque_cap', True):
         raise RuntimeError('Stop searches need the per-cycle 0x6072 clamp, which a mit:=true '
-                           'session does not have (fixed drive cap only). Restart '
-                           'arm01.launch.py without mit:=true.')
+                           'session (the default) does not have (fixed drive cap only). Restart '
+                           'arm01.launch.py with mit:=false.')
     if speed is None:
         speed = SPEED * (2 if ctx.quick else 1)
     if baseline not in ('model', 'measured'):

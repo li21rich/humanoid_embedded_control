@@ -149,9 +149,16 @@ def guard(args):
         rest_cmd += ['--calib-version', str(args.calib_version)]
     w = _Watch(arm.n)
     say = lambda text: print('[arm guard] ' + text, flush=True)  # noqa: E731
+    time.sleep(1.0)     # discovery
+    if w.node.count_publishers('/arm_node/status') > 0:
+        say('arm node is running and already does this (fault reset and rest); not starting a '
+            'second guard. Watch it with `ros2 topic echo /arm_node/status`.')
+        w.close()
+        return 1
     armed = False
     enabled_since = None
     last_recovery = -1e9
+    latched = False     # a fault was handled; cleared once every drive is enabled again
     try:
         while True:
             time.sleep(0.02)
@@ -170,9 +177,14 @@ def guard(args):
                 continue
             faulted = _faulted(sw)
             if not faulted.any():
+                if _enabled(sw).all():
+                    latched = False
                 continue
-            armed = False
-            enabled_since = None
+            # armed stays set: re-arming after a recovery missed a fault that came within
+            # ARM_AFTER_S of it (it never saw every drive enabled for that long again)
+            if latched:
+                continue
+            latched = True
             say('FAULT on %s (%s). The other joints hold.' % (_names(arm, faulted), _status_text(arm, sw)))
             if time.monotonic() - last_recovery < REARM_S:
                 say('second fault within %.0f s of a recovery: not resetting again. Support the arm, '
@@ -187,6 +199,7 @@ def guard(args):
                     'Support the arm, then stop the launch (the arm goes limp) and power-cycle '
                     'the drives.' % _status_text(arm, sw))
                 continue
+            latched = False
             say('drive re-enabled; moving to rest in %.1f s' % BEFORE_REST_S)
             time.sleep(BEFORE_REST_S)
             code = subprocess.call(rest_cmd)

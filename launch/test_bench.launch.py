@@ -84,7 +84,8 @@ def _setup(context):
                  limits[n][0] < limits[n][1]))
                 for n in [j.name for j in config.joints]):
             raise RuntimeError('Record a passive arm reference for position holding, or '
-                               'complete arm calibration with the arm launch stopped first.')
+                               'complete arm calibration with the arm launch stopped first '
+                               '(enable_motion:=false launches feedback only).')
         import hashlib
         with open(arg('joints_file'), 'rb') as joint_file:
             joint_hash = hashlib.sha256(joint_file.read()).hexdigest()[:16]

@@ -95,7 +95,7 @@ def hardware_check(ctx, soak_s):
     client, model, arm = ctx.client, ctx.model, ctx.arm
     state = client.state()
     if not np.all((state.status & 0x6f) == 0x27):
-        raise RuntimeError('Drives are disabled or faulted. Commission first, then launch enable_motion:=true.')
+        raise RuntimeError('Drives are disabled or faulted. Commission first, then start arm01.launch.py (motors on by default).')
     if np.any(state.q < model.lower) or np.any(state.q > model.upper):
         raise RuntimeError('A joint is outside its measured software limits. '
                            'Reposition it with motor enabling disabled before bringup.')

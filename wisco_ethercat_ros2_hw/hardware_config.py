@@ -29,8 +29,9 @@ CONTROL_MODES = {
     # from 0x607A, 0x60FF, 0x6071 and the gains 0x2000 / 0x2001 (x1000), all in
     # RxPDO 0x1601. Each joint exports position, velocity, effort, mit_kp, mit_kd.
     'mit': (5, 'mit'),
-    # The arm stack's Mode P / Mode T (spec: Hardware assumptions): starts in
-    # CSP (8); the ArmController switches 0x6060 to CST (10) at runtime. Each
+    # The arm stack (ArmController): starts in CSP (8). One drive mode per session:
+    # CSP for the whole session by default; with mit:=true the controller hands
+    # over to MIT (5) once at activation and runs everything there (no CST). Each
     # joint exports position (0x607A), effort (0x6071), torque_offset (0x60B2,
     # gravity + friction feedforward in CSP), velocity_offset (0x60B1, the planned
     # velocity as CSP feedforward), mode_of_operation (0x6060) and
@@ -539,6 +540,13 @@ class HardwareConfig:
             'velocity_ff_gain': float(arm_config.get('velocity_ff_gain', 1.0)),
             'velocity_ff_tau_s': float(arm_config.get('velocity_ff_tau_s', 0.02)),
             'coulomb_ff_nm': [j.coulomb_ff_nm for j in self.joints],
+            # MIT breakaway push (static friction above Coulomb), Nm; 0: off
+            'breakaway_nm': [float(rows.get(j.name, {}).get('breakaway_nm') or 0.0) for j in self.joints],
+            # MIT range-end friction: extra Coulomb past |q| = start, per rad; 0: off
+            'edge_friction_start_rad': [math.radians(float(rows.get(j.name, {}).get('edge_friction_start_deg') or 0.0))
+                                        for j in self.joints],
+            'edge_friction_nm_per_rad': [math.degrees(float(rows.get(j.name, {}).get('edge_friction_nm_per_deg') or 0.0))
+                                         for j in self.joints],
             'calibration_file': calibration_file or '',
         }
         zones = arm_config.get('keep_out_deg') or []

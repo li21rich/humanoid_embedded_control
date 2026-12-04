@@ -19,6 +19,16 @@ a first moment (4 numbers), to the torque the calibrated model leaves over:
 
 `--from-data FILE` refits a saved run (arm_logs/gravity_*.yaml) without moving.
 
+`--fit-kt` (with --fit-masses): also fits a torque scale s_j per loaded joint,
+tau_measured = s_j * tau_gravity, and writes it as the calibrated torque constant
+(kt_output_nm_per_a = kt / s_j), which both the torque readings and the drive commands
+use. arm01, 2026-12-01: three sweep runs gave the same scales (J1 ~1.00, J2 ~0.96,
+J3 ~1.05, J4 ~1.05); without them J2/J3 tied v18 and failed the beats-current test.
+
+`--prior-data FILE...` adds earlier runs' measured poses (all of them) to the fit set;
+the held-out poses are still only this run's. The files must have been measured with
+the same torque constants as this calibration (checked).
+
 Pass: torque residual under 5% of each joint's peak gravity torque on 10
 held-out poses. A center of mass that moves more than 10 mm from the URDF
 is flagged: check that link's CAD and wiring before trusting the fit.
@@ -45,6 +55,17 @@ SIGN_SWING_MIN_NM = 0.3
 SIGN_SWING_REPEATS = 3.0
 SWEEP = 2 * DEG
 SPEED = 0.056         # rad/s through each pose (0.04 until 2026-11-23, +40% on request)
+# Stick-slip (arm01, 2026-12-01): the X4-10 wrist drives' soft position loop sticks at
+# 0.056 rad/s; in the ±2 deg sweep J6 was stuck for over half the averaging window in 78 of
+# 100 passes (J7 52/100) while J1-J5 slid every pass, so up/down averaging did not cancel
+# friction and a re-measured pose repeated only to 0.25-0.44 Nm. Those joints now sweep
+# SLIDE_BOOST x farther and faster (same duration), and every joint's torque is averaged
+# only over samples where it is sliding the commanded way (|qd| > SLIDE_FRACTION x its
+# sweep speed): on that run's raw data J6's re-measured poses then agree to 0.03-0.05 Nm.
+SLIDE_BOOST_MODELS = ('x4_10',)
+SLIDE_BOOST = 3.0
+SLIDE_FRACTION = 0.5
+MIN_SLIDE_S = 0.1     # less sliding than this in a pass: fall back to the mid-window mean
 MOVE_SPEED = 0.56     # rad/s between poses (was the 0.4 calibration cap, +40%)
 N_FIT, N_TEST = 12, 4 # 16 poses x 7 joints for <= 28 parameters (rank ~14); was 32 + 10
 # Poses near hanging (the rest pose, where float starts): the random draw's 12 deg margin
@@ -55,31 +76,58 @@ N_NEAR_FIT, N_NEAR_TEST = 4, 2
 NEAR_HANGING_DEG = 30.0
 N_REPEAT = 2          # test poses measured twice: the repeatability floor of the pass check
 PRIOR_WEIGHT = 1e-3
+KT_ITERS = 10         # alternating fits: link masses on tau / s, then s per joint
+KT_SCALE_FLAG = (0.85, 1.15)   # a torque scale outside this is flagged (not failed)
+
+
+def sweep_boost(arm) -> np.ndarray:
+    """Per joint: how much farther and faster than SWEEP / SPEED it sweeps."""
+    return np.array([SLIDE_BOOST if j.model in SLIDE_BOOST_MODELS else 1.0 for j in arm.joints])
+
+
+def sliding_mean(tau, qd, sgn, speed, mid, min_samples):
+    """Per joint: mean torque over the samples where the joint slides the commanded way,
+    or the mid-window mean (and False) where it slid for too few samples."""
+    out, slid = np.zeros(tau.shape[1]), np.zeros(tau.shape[1], bool)
+    for j in range(tau.shape[1]):
+        moving = sgn * qd[:, j] > SLIDE_FRACTION * speed[j]
+        slid[j] = moving.sum() >= min_samples
+        out[j] = tau[moving, j].mean() if slid[j] else tau[mid, j].mean()
+    return out, slid
 
 
 def measure_pose(ctx, q, clamp, sweep=SWEEP, speed=SPEED):
-    """Measured joint torque at q, averaged over an up and a down pass."""
+    """Measured joint torque at q, averaged over an up and a down pass (each joint only
+    while it slides; see SLIDE_BOOST)."""
     client = ctx.client
-    available = float(np.min(np.minimum(q - ctx.model.lower, ctx.model.upper - q)))
-    sweep = min(sweep, max(0.0, available) * 0.9)
-    if sweep < 0.01 * DEG:
+    boost = sweep_boost(ctx.arm) if getattr(ctx, 'arm', None) is not None else np.ones(len(q))
+    available = np.minimum(q - ctx.model.lower, ctx.model.upper - q)
+    sweeps = np.minimum(sweep * boost, np.maximum(0.0, available) * 0.9)
+    if np.any(sweeps < 0.01 * DEG):
         raise RuntimeError('Gravity measurement pose has insufficient clearance for its sweep.')
-    passes = []
+    # every joint sweeps in the same time: its speed scales with its sweep
+    duration = 2 * sweep / speed
+    speeds = 2 * sweeps / duration
+    passes, stuck = [], np.zeros(len(q), bool)
     for sgn in (+1, -1):
-        start = q - sgn * sweep
+        start = q - sgn * sweeps
         move_to(client, start, max_speed=MOVE_SPEED, settle=0.3, torque_clamp=clamp)
-        n = max(2, int(2 * sweep / speed / client.cmd_dt))
+        n = max(2, int(duration / client.cmd_dt))
         s = np.linspace(0, 1, n)[:, None]
-        qs = start[None, :] + sgn * 2 * sweep * s
-        qds = np.repeat((sgn * speed * np.ones(len(q)))[None, :], n, axis=0)
+        qs = start[None, :] + sgn * 2 * sweeps[None, :] * s
+        qds = np.repeat((sgn * speeds)[None, :], n, axis=0)
         tr = Trace()
         stream(client, qs, qds, trace=tr, torque_clamp=clamp)
         a = tr.arrays()
-        mid = slice(n // 4, 3 * n // 4)
-        passes.append((a['tau'][mid].mean(axis=0), a['q'][mid].mean(axis=0)))
+        mid = slice(len(a['tau']) // 4, 3 * len(a['tau']) // 4)
+        tau_p, slid = sliding_mean(a['tau'], a['qd'], sgn, speeds, mid,
+                                   max(5, int(MIN_SLIDE_S / client.cmd_dt)))
+        stuck |= ~slid
+        passes.append((tau_p, a['q'][mid].mean(axis=0)))
     tau = 0.5 * (passes[0][0] + passes[1][0])
     q_meas = 0.5 * (passes[0][1] + passes[1][1])
     measure_pose.friction = 0.5 * np.abs(passes[0][0] - passes[1][0])   # up vs down pass
+    measure_pose.stuck = stuck
     return tau, q_meas
 
 
@@ -346,8 +394,40 @@ def run_tool(ctx, data, n_fit, n_test, repeat_nm, friction_nm, source) -> StageR
                        lines, flags), model, data, repeat_nm, arm.names)
 
 
+def measured_kt(ctx) -> np.ndarray:
+    """The torque constants (Nm/A at the output) this calibration converts torque with."""
+    from ..units import Units
+    return Units(ctx.arm, ctx.calibration).kt
+
+
+def load_prior(ctx, paths) -> list:
+    """--prior-data: every measured (q, tau) pair of earlier gravity runs, refusing a run
+    measured with other torque constants (its torques would be in other units)."""
+    import os
+    import yaml
+    from ..units import Units
+    out, here = [], measured_kt(ctx)
+    for path in paths or ():
+        with open(path) as f:
+            report = yaml.safe_load(f)
+        m = report['metrics']
+        kt = m.get('measured_kt_nm_per_a')
+        if kt is None:
+            # runs from before 2026-12-01 did not record it: use the calibration they ran on
+            cal_path = report.get('calibration')
+            if not cal_path or not os.path.exists(cal_path):
+                raise ValueError('%s: cannot tell which torque constants it was measured with' % path)
+            with open(cal_path) as f:
+                kt = Units(ctx.arm, yaml.safe_load(f)).kt
+        if not np.allclose(np.asarray(kt, float), here, rtol=1e-6):
+            raise ValueError('%s was measured with torque constants %s, this calibration uses %s: '
+                             'its torques are in other units' % (path, np.round(kt, 4), np.round(here, 4)))
+        out += [(np.array(q), np.array(t)) for q, t in zip(m['measured_poses_rad'], m['holding_torques_nm'])]
+    return out
+
+
 def run_from_data(ctx: StageContext, path: str, fit_tool: bool = True,
-                  fit_masses: bool = False) -> StageResult:
+                  fit_masses: bool = False, fit_kt: bool = False, prior_data=None) -> StageResult:
     """--from-data: refit a saved gravity run, no motion (the tool fit with --fit-tool,
     else the link fit)."""
     import yaml
@@ -359,16 +439,25 @@ def run_from_data(ctx: StageContext, path: str, fit_tool: bool = True,
     data = list(zip(Q, T))
     if fit_tool:
         return run_tool(ctx, data, n_fit, n_test, np.array(m['repeat_nm']), np.array(m['friction_nm']), path)
-    return fit_links(ctx, data, n_fit, n_test, np.array(m['repeat_nm']), np.array(m['friction_nm']),
-                     fit_masses=fit_masses, source=path)
+    prior = load_prior(ctx, prior_data)
+    return fit_links(ctx, prior + data, len(prior) + n_fit, n_test, np.array(m['repeat_nm']),
+                     np.array(m['friction_nm']), fit_masses=fit_masses, fit_kt=fit_kt, source=path,
+                     n_prior=len(prior))
 
 
 def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bool = False,
-        static: bool = False, fit_tool: bool = False, from_data: str = None) -> StageResult:
-    if from_data:
-        return run_from_data(ctx, from_data, fit_tool=fit_tool, fit_masses=fit_masses)
+        static: bool = False, fit_tool: bool = False, from_data: str = None, fit_kt: bool = False,
+        prior_data=None) -> StageResult:
     if fit_tool and fit_masses:
         raise ValueError('--fit-tool and --fit-masses: pick one')
+    if fit_kt and not fit_masses:
+        raise ValueError('--fit-kt needs --fit-masses')
+    if prior_data and fit_tool:
+        raise ValueError('--prior-data is for the link fit, not --fit-tool')
+    if from_data:
+        return run_from_data(ctx, from_data, fit_tool=fit_tool, fit_masses=fit_masses, fit_kt=fit_kt,
+                             prior_data=prior_data)
+    prior = load_prior(ctx, prior_data)      # before any motion: a unit mismatch stops here
     client, arm = ctx.client, ctx.arm
     if not ctx.sim:
         # the gripper in one place for every pose (and the same place as rest): open, its
@@ -398,12 +487,15 @@ def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bo
     schedule = fit_poses + test_poses + test_poses[:n_rep]
     measure = measure_static_pose if static else measure_pose
     data, frictions = [], []
+    stuck_count = np.zeros(model.n, int)
     for pose_index, q in enumerate(schedule):
         if not ctx.sim:
             print('Gravity measurement %d/%d' % (pose_index + 1, len(schedule)), flush=True)
         clamp = np.minimum(peak, np.abs(model.gravity(q)) * 1.5 + 0.25 * peak)
         tau, q_meas = measure(ctx, q, clamp)
         data.append((q_meas, tau))
+        if not static:
+            stuck_count += measure_pose.stuck
         frictions.append(getattr(measure, 'friction', np.zeros(model.n)) if not static else np.zeros(model.n))
     move_to(client, home, max_speed=MOVE_SPEED)
     repeats = data[n_fit + n_test:]
@@ -412,14 +504,22 @@ def run(ctx: StageContext, n_fit: int = None, n_test: int = None, fit_masses: bo
                  if repeats else np.zeros(model.n))
     friction_nm = np.median(np.array(frictions), axis=0) if frictions else np.zeros(model.n)
     if fit_tool:
-        return run_tool(ctx, data, n_fit, n_test, repeat_nm, friction_nm, 'measured now')
-    return fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=fit_masses, static=static)
+        result = run_tool(ctx, data, n_fit, n_test, repeat_nm, friction_nm, 'measured now')
+    else:
+        result = fit_links(ctx, prior + data, len(prior) + n_fit, n_test, repeat_nm, friction_nm,
+                           fit_masses=fit_masses, static=static, fit_kt=fit_kt, n_prior=len(prior))
+    if not static:
+        result.metrics['stuck_poses'] = stuck_count.tolist()
+        result.lines.append('sweeps where a joint never slid (torque from the mid-window mean): %s' % ', '.join(
+            '%s %d/%d' % (name, c, len(schedule)) for name, c in zip(ctx.arm.names, stuck_count)))
+    return result
 
 
 def fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=False, static=False,
-              source='measured now') -> StageResult:
+              source='measured now', fit_kt=False, n_prior=0) -> StageResult:
     """The link fit (first moments, or masses + springs with fit_masses) on measured
-    (q, tau) pairs: the first n_fit fit, the next n_test are held out."""
+    (q, tau) pairs: the first n_fit fit (the first n_prior of them from --prior-data),
+    the next n_test are held out. fit_kt: also a torque scale per loaded joint."""
     arm = ctx.arm
     model = ctx.model.copy()
     peak_g = model.peak_gravity_torque()
@@ -433,22 +533,34 @@ def fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=False
     prior = model.first_moments()
     before = np.abs(residuals(model, Qt, Tt)).max(axis=0)
     springs = None
+    scale_t = np.ones(model.n)           # measured torque = scale_t * model gravity
+    kt_joints = []
     if fit_masses:
         # joint springs on the loaded joints: arm01's J2 carries a cable spring the rigid
         # bodies cannot (-0.4 Nm near hanging, 2026-11-24)
         spring_joints = [i for i in range(model.n) if peak_g[i] >= LOADED_NM]
-        masses, h, sv, basis, (sp_off, sp_k) = fit_static_parameters(
-            model, Qf, Tf, np.maximum(peak_g, 0.1), springs=spring_joints)
-        fitted = {link: {'mass_kg': float(masses[k]), 'com_m': (h[3*k:3*k+3] / masses[k]).tolist()}
-                  for k, link in enumerate(model.link_names())}
-        springs = {name: {'offset_nm': float(sp_off[i]), 'stiffness_nm_per_rad': float(sp_k[i])}
-                   for i, name in enumerate(arm.names)}
+        kt_joints = spring_joints if fit_kt else []
+        Tf_arr = np.array(Tf)
+        for _ in range(KT_ITERS if kt_joints else 1):
+            masses, h, sv, basis, (sp_off, sp_k) = fit_static_parameters(
+                model, Qf, list(Tf_arr / scale_t), np.maximum(peak_g, 0.1), springs=spring_joints)
+            fitted = {link: {'mass_kg': float(masses[k]), 'com_m': (h[3*k:3*k+3] / masses[k]).tolist()}
+                      for k, link in enumerate(model.link_names())}
+            springs = {name: {'offset_nm': float(sp_off[i]), 'stiffness_nm_per_rad': float(sp_k[i])}
+                       for i, name in enumerate(arm.names)}
+            if not kt_joints:
+                break
+            trial = model.copy()
+            trial.apply_calibration({'link_inertials': fitted, 'joint_springs': springs})
+            G = np.array([trial.gravity(q) for q in Qf])
+            for j in kt_joints:
+                scale_t[j] = float(np.dot(G[:, j], Tf_arr[:, j]) / np.dot(G[:, j], G[:, j]))
         model.apply_calibration({'link_inertials': fitted, 'joint_springs': springs})
     else:
         h, sv = fit_first_moments(model, Qf, Tf, masses, prior, scale=np.maximum(peak_g, 0.1))
         basis = fit_first_moments.row_space
         model.set_first_moments(h)
-    after = residuals(model, Qt, Tt)
+    after = np.array([t - scale_t * model.gravity(q) for q, t in zip(Qt, Tt)])
     worst = np.abs(after).max(axis=0)
     # a joint that carries almost no gravity cannot be judged below the drive's
     # torque resolution: the threshold is max(5% of peak gravity, one 0x6077 count)
@@ -490,8 +602,9 @@ def fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=False
             flags.append('%s: COM moved %.1f mm from the URDF; check its CAD and wiring' % (link, shift * 1e3))
     for i, name in enumerate(arm.names):
         ok = beats_urdf[i] and within[i]
-        lines.append('%-15s held-out residual %.3f Nm = %.1f%% of peak gravity %.2f Nm (URDF %.3f; '
-                     'repeat %.3f, friction %.3f)%s' % (name, worst[i], 100 * frac[i], peak_g[i], before[i],
+        lines.append('%-15s held-out residual %.3f Nm = %.1f%% of peak gravity %.2f Nm (v%s now %.3f; '
+                     'repeat %.3f, friction %.3f)%s' % (name, worst[i], 100 * frac[i], peak_g[i],
+                                                       ctx.calibration.get('version'), before[i],
                                                        repeat_nm[i], friction_nm[i], '' if ok else '  <-- FAIL'))
     if fit_masses:
         # diagnostic only (nothing written): a constant per-joint offset soaks up torque no
@@ -510,6 +623,20 @@ def fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=False
         for name, e in springs.items():
             if e['offset_nm'] or e['stiffness_nm_per_rad']:
                 lines.append('  %-15s %+.3f Nm %+.3f Nm/rad' % (name, e['offset_nm'], e['stiffness_nm_per_rad']))
+    kt_now = measured_kt(ctx)
+    kt_new = {}
+    if kt_joints:
+        lines.append('torque scale (measured / model gravity; written as the torque constant kt / scale):')
+        for j in kt_joints:
+            kt_new[arm.names[j]] = float(kt_now[j] / scale_t[j])
+            lines.append('  %-15s %.3f  kt %.4f -> %.4f Nm/A' % (arm.names[j], scale_t[j], kt_now[j],
+                                                              kt_new[arm.names[j]]))
+            if not KT_SCALE_FLAG[0] <= scale_t[j] <= KT_SCALE_FLAG[1]:
+                flags.append('%s: torque scale %.3f is outside %.2f-%.2f; check its Kt (arm kt) before '
+                             'trusting it' % (arm.names[j], scale_t[j], *KT_SCALE_FLAG))
+    if n_prior:
+        lines.append('fit on %d poses: %d from --prior-data + %d measured now; judged on %d held-out poses '
+                     'from this run only' % (n_fit, n_prior, n_fit - n_prior, n_test))
     cond = float(sv[0] / sv[sv > sv[0] * 1e-9][-1]) if len(sv) else float('nan')
     rank = int(np.sum(sv > sv[0] * 1e-6))
     lines.append('regressor rank %d of %d first-moment parameters (rest held at URDF values)' % (rank, len(h)))
@@ -517,14 +644,19 @@ def fit_links(ctx, data, n_fit, n_test, repeat_nm, friction_nm, fit_masses=False
                        {'residual_frac': frac.tolist(), 'residual_nm': worst.tolist(),
                         'repeat_nm': repeat_nm.tolist(), 'friction_nm': friction_nm.tolist(),
                         'before_nm': before.tolist(), 'rank': rank, 'cond': cond,
-                        'measured_poses_rad': [q.tolist() for q, _ in data],
-                        'holding_torques_nm': [tau.tolist() for _, tau in data],
-                        'fit_poses': [q.tolist() for q in Qf], 'test_poses': [q.tolist() for q in Qt]},
+                        'measured_poses_rad': [q.tolist() for q, _ in data[n_prior:]],
+                        'holding_torques_nm': [tau.tolist() for _, tau in data[n_prior:]],
+                        'fit_poses': [q.tolist() for q in Qf[n_prior:]], 'test_poses': [q.tolist() for q in Qt],
+                        'measured_kt_nm_per_a': kt_now.tolist(), 'torque_scale': scale_t.tolist(),
+                        'n_prior': n_prior},
                        dict({'link_inertials': inertials,
                              'gravity_validation': {'passed': passed, 'fit_masses': fit_masses,
+                                                    'fit_kt': bool(kt_joints), 'torque_scale': scale_t.tolist(),
+                                                    'n_prior_poses': n_prior,
                                                     'max_residual_nm': worst.tolist(),
                                                     # gravity-check's pass rule and its in/out-of-range note
                                                     'friction_nm': friction_nm.tolist(),
                                                     'poses_rad': [q.tolist() for q, _ in data]}},
-                            **({'joint_springs': springs} if springs else {})), lines, flags),
+                            **({'joint_springs': springs} if springs else {}),
+                            **({'kt_output_nm_per_a': kt_new} if kt_new else {})), lines, flags),
         model, data, repeat_nm, arm.names)

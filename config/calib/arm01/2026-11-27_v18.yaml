@@ -3,7 +3,7 @@ version: 18
 arm_serial: arm01
 date: '2026-11-27'
 git_sha: 2d4843c
-joint_config_hash: c4a291eeca82930f
+joint_config_hash: 878a318341075ea1
 stage: stop_zero_cad_align
 zero_offsets_rad:
   shoulder_pitch: -0.4208154029500403

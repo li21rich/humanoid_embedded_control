@@ -25,7 +25,9 @@
 #     1-3 Nm beyond gravity + friction (99th percentile 0.6-1.8 Nm), so normal motion
 #     never reaches it. Remove from every joint to turn it off.
 #
-# !!! UNCAPPED FOR THE 5 LB LOAD TEST (2026-11-28): RESTORE BEFORE NORMAL USE !!!
+# TORQUE CAPS = 90 % OF THE DATASHEET PEAK: DELIBERATE, the operating cap (user, 2026-12-02).
+#   Set for the 5 lb load test on 2026-11-28/30 and kept. The notes below are the history;
+#   the "restore" steps are only for going back to rated caps on purpose.
 #   rt_max_torque_nm = 90 % of the datasheet PEAK on every joint: J1/J2 54, J3-J5 30.6,
 #     J6/J7 9 Nm (was 20/20/10.5/15/10.5/4/4), with use_peak_torque_limit: true added on
 #     every joint (J4 had it before; keep J4's).
@@ -121,22 +123,19 @@ joints:
     rated_current_a: 9.5  # datasheet rms; 0x6075 holds the drive value (read over SDO)
     max_torque_nm: 12.0  # bring-up clamp (x6_60: datasheet rated 20 Nm, peak in the model table)
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 153 rpm = 16.0 rad/s)
-    rt_max_torque_nm: 54.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x6_60 datasheet peak (60 Nm) since 2026-11-30 (0x6072 2707 per mille, see the banner); was 20.0. Restore after the test.
-    max_torque_permille: 2707  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 54.0 Nm, 90% of the x6_60 peak (60 Nm), so MIT sessions get the same cap as rt_max_torque_nm (14.4 Nm model default). Restore after the test.
+    rt_max_torque_nm: 54.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x6_60 datasheet peak (60 Nm) since 2026-11-30 (0x6072 2707 per mille, see the banner); was 20.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 2707  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 54.0 Nm, 90% of the x6_60 peak (60 Nm), so MIT sessions get the same cap as rt_max_torque_nm (14.4 Nm model default). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     use_peak_torque_limit: true  # 2026-11-28 load test: lets rt_max_torque_nm reach the peak
     rt_max_vel_rad_s: 16.0
-    csp_torque_margin_nm: 54.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 10.0. Restore after the test.
-    gains: {kp: 60.0, kd: 2.0}
+    csp_torque_margin_nm: 54.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 10.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 60.0, kd: 6.0}  # 2026-12-02: was kd 2.0; 5 lb on, J1/J2 rang at ~1 Hz after a stop (damping ratio ~0.17, inertia ~0.5 kg m^2); kd 6 -> ~0.5 loaded, ~1 bare; drive-side D, no bus delay
   - name: shoulder_roll       # J2, ROM 0..+190 deg
-    # !!! ZERO OFF (found 2026-11-28, calibration v18): J2 reads about 5-5.5 deg HIGH.
-    # Physically the lower hard stop is ~-5 deg from hanging; the calibration has it at ~-0.3.
-    # A level full lateral raise needs `arm goto 90 95 0 0 0 0 0`, not 90 (checked by eye
-    # with the 5 lb on: 95 looks level). The v18 gravity fit hid it as a -0.55 Nm J2 "spring"
-    # offset (it moves the modelled hanging point from 1.7 to 7.7 deg), which only covers the
-    # arm's own weight: with a payload in the comp, float pushes J2 up near hanging (~+1 Nm
-    # with the 5 lb). Proper fix (not done): correct J2's CAD stop angle and redo J2's zero,
-    # move the URDF lower limit (it assumes the arm hangs at the stop), and refit gravity so
-    # the -0.55 Nm offset goes away.
+    # Zero corrected in calibration v26 (2026-12-01): J2 read ~6 deg HIGH (found 2026-11-28 by
+    # eye, then fitted: 222 bare sweep poses + 11 poses with the 5 lb). The stop pair matches
+    # the CAD travel; the CAD lower-stop angle (-0.12 deg) is what was wrong, the real stop is
+    # ~-6 deg. v26 shifts the zero and the soft limits by -6 deg and refits gravity (the old
+    # -0.45 Nm J2 "spring" that hid it dropped to -0.22). `arm autocal --cad-align` would undo
+    # it. Poses saved in joint angles before v26 sit 6 deg higher at J2 now.
     float_friction_gain: 0.55
     float_damping: 0.3   # float viscous damping, Nm s/rad: slows a drift once the joint moves (2026-11-27)
     bus_position: 1
@@ -150,12 +149,12 @@ joints:
     rated_current_a: 9.5  # datasheet rms; 0x6075 holds the drive value (read over SDO)
     max_torque_nm: 12.0  # bring-up clamp (x6_60: datasheet rated 20 Nm, peak in the model table)
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 153 rpm = 16.0 rad/s)
-    rt_max_torque_nm: 54.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x6_60 datasheet peak (60 Nm) since 2026-11-30 (0x6072 2707 per mille, see the banner); was 20.0. Restore after the test.
-    max_torque_permille: 2707  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 54.0 Nm, 90% of the x6_60 peak (60 Nm), so MIT sessions get the same cap as rt_max_torque_nm (14.4 Nm model default). Restore after the test.
+    rt_max_torque_nm: 54.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x6_60 datasheet peak (60 Nm) since 2026-11-30 (0x6072 2707 per mille, see the banner); was 20.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 2707  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 54.0 Nm, 90% of the x6_60 peak (60 Nm), so MIT sessions get the same cap as rt_max_torque_nm (14.4 Nm model default). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     use_peak_torque_limit: true  # 2026-11-28 load test: lets rt_max_torque_nm reach the peak
     rt_max_vel_rad_s: 16.0
-    csp_torque_margin_nm: 54.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 10.0. Restore after the test.
-    gains: {kp: 60.0, kd: 2.0}
+    csp_torque_margin_nm: 54.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 10.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 60.0, kd: 6.0}  # 2026-12-02: was kd 2.0; 5 lb on, J1/J2 rang at ~1 Hz after a stop (damping ratio ~0.17, inertia ~0.5 kg m^2); kd 6 -> ~0.5 loaded, ~1 bare; drive-side D, no bus delay
   - name: shoulder_yaw        # J3, ROM -90..+90 deg
     float_friction_gain: 0.35  # less Coulomb help than the rest: at 0.55 a push went into J3, the least-resisting joint (float, 2026-11-27)
     float_damping: 0.3   # float viscous damping, Nm s/rad: slows a drift once the joint moves (2026-11-27)
@@ -169,12 +168,13 @@ joints:
     max_torque_nm: 10.0  # raised from the 6 Nm bring-up clamp: the real forearm needs ~5 Nm at
                          # 26 deg elbow (x4_36: datasheet rated 10.5 Nm, peak in the model table)
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 83 rpm = 8.7 rad/s)
-    rt_max_torque_nm: 30.6  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_36 datasheet peak (34 Nm) since 2026-11-30 (0x6072 2640 per mille, see the banner); was 10.5. Restore after the test.
-    max_torque_permille: 2640  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 30.6 Nm, 90% of the x4_36 peak (34 Nm), so MIT sessions get the same cap as rt_max_torque_nm (was 1035 = 12.0 Nm). Restore after the test.
+    rt_max_torque_nm: 30.6  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_36 datasheet peak (34 Nm) since 2026-11-30 (0x6072 2640 per mille, see the banner); was 10.5. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 2640  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 30.6 Nm, 90% of the x4_36 peak (34 Nm), so MIT sessions get the same cap as rt_max_torque_nm (was 1035 = 12.0 Nm). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     use_peak_torque_limit: true  # 2026-11-28 load test: lets rt_max_torque_nm reach the peak
     rt_max_vel_rad_s: 8.69
-    csp_torque_margin_nm: 30.6  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 5.25. Restore after the test.
-    gains: {kp: 30.0, kd: 1.0}
+    csp_torque_margin_nm: 30.6  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 5.25. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 60.0, kd: 2.0}  # 2026-12-01: was {kp: 30.0, kd: 1.0}; MIT joint-test 1 rad/s: stuck at stroke start/stop (breakaway), 8.9 % stuck
+    breakaway_nm: 0.5  # MIT: push over Coulomb while stuck behind a moving target (2026-12-01 no-load joint-tests: breakaway 0.78 Nm vs Coulomb ff 0.27)
   - name: elbow               # J4, ROM 0..+130 deg
     float_friction_gain: 0.55
     float_damping: 0.3   # float viscous damping, Nm s/rad: slows a drift once the joint moves (2026-11-27)
@@ -191,11 +191,12 @@ joints:
                          # 7.2 Nm (+31.7 deg); it needs ~10 Nm at horizontal (x4_36 peak 34 Nm)
     use_peak_torque_limit: true  # short tests only: the peak is not a continuous rating
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 83 rpm = 8.7 rad/s)
-    rt_max_torque_nm: 30.6  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_36 datasheet peak (34 Nm) since 2026-11-30 (0x6072 2640 per mille, see the banner); was 15.0. Restore after the test.
-    max_torque_permille: 2640  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 30.6 Nm, 90% of the x4_36 peak (34 Nm), so MIT sessions get the same cap as rt_max_torque_nm (was 1553 = 18.0 Nm). Restore after the test.
+    rt_max_torque_nm: 30.6  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_36 datasheet peak (34 Nm) since 2026-11-30 (0x6072 2640 per mille, see the banner); was 15.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 2640  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 30.6 Nm, 90% of the x4_36 peak (34 Nm), so MIT sessions get the same cap as rt_max_torque_nm (was 1553 = 18.0 Nm). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     rt_max_vel_rad_s: 8.69
-    csp_torque_margin_nm: 30.6  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 7.5. Restore after the test.
-    gains: {kp: 30.0, kd: 1.0}
+    csp_torque_margin_nm: 30.6  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 7.5. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 60.0, kd: 2.0}  # 2026-12-01: was {kp: 30.0, kd: 1.0}; MIT joint-test 1 rad/s: stuck at stroke start/stop (breakaway), 10.1 % stuck
+    breakaway_nm: 0.5  # MIT: push over Coulomb while stuck behind a moving target (2026-12-01 no-load joint-tests: breakaway 1.0 Nm vs Coulomb ff 0.39-0.44)
   - name: forearm_yaw         # J5, ROM -90..+90 deg
     float_friction_gain: 0.55
     bus_position: 4
@@ -208,12 +209,16 @@ joints:
     max_torque_nm: 10.0  # raised from the 6 Nm bring-up clamp: the real forearm needs ~5 Nm at
                          # 26 deg elbow (x4_36: datasheet rated 10.5 Nm, peak in the model table)
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 83 rpm = 8.7 rad/s)
-    rt_max_torque_nm: 30.6  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_36 datasheet peak (34 Nm) since 2026-11-30 (0x6072 2640 per mille, see the banner); was 10.5. Restore after the test.
-    max_torque_permille: 2640  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 30.6 Nm, 90% of the x4_36 peak (34 Nm), so MIT sessions get the same cap as rt_max_torque_nm (was 1035 = 12.0 Nm). Restore after the test.
+    rt_max_torque_nm: 30.6  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_36 datasheet peak (34 Nm) since 2026-11-30 (0x6072 2640 per mille, see the banner); was 10.5. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 2640  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 30.6 Nm, 90% of the x4_36 peak (34 Nm), so MIT sessions get the same cap as rt_max_torque_nm (was 1035 = 12.0 Nm). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     use_peak_torque_limit: true  # 2026-11-28 load test: lets rt_max_torque_nm reach the peak
     rt_max_vel_rad_s: 8.69
-    csp_torque_margin_nm: 30.6  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 5.25. Restore after the test.
-    gains: {kp: 20.0, kd: 0.6}
+    csp_torque_margin_nm: 30.6  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 5.25. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 100.0, kd: 3.3}  # 2026-12-02: was {kp: 60.0, kd: 2.0} (12-01, was 20 / 0.6); full-ROM: friction rises 0.26 -> 0.6-1.1 Nm past +-60 deg (bare too, likely cable twist), 10.6 % stick-slip at the stroke ends; 100 / 3.3 held on the bench (2026-11-27)
+    breakaway_nm: 0.9  # MIT: push over Coulomb while stuck behind a moving target. 2026-12-02: was 0.45; bare full-ROM at kp 100 stuck 64-152 ms at every stroke start/turnaround (target < 0.07 rad/s), breaking loose at 1.34-1.73 Nm vs 0.3-0.6 moving, then lurching 0.36 rad/s; 0.27 + 0.9 stays under the lowest breakaway
+    # MIT range-end friction (2026-12-02): J5 Coulomb rises past +-45 deg (0.26 Nm inside, 0.39 at 52, 0.6 at 67, 0.83-1.08 at 82+, bare and loaded; cable twist?), ~0.017 Nm/deg; the controller adds 0.015 Nm/deg past 45 deg in the target direction (capped at 1 Nm). 5 lb full-ROM joint-test at kp 100: 15% stuck past 60 deg vs 7% overall
+    edge_friction_start_deg: 45.0
+    edge_friction_nm_per_deg: 0.015
     # float (Mode T) viscous damping, Nm s/rad: the light joints buzz in pure CST (J5 0.33
     # rad/s peak over 0.3 deg, 2026-11-23 gravity check); = gains.kd
     float_damping: 0.6
@@ -228,12 +233,13 @@ joints:
     rated_current_a: 7.8  # datasheet rms; 0x6075 holds the drive value (read over SDO)
     max_torque_nm: 2.5  # bring-up clamp (x4_10: datasheet rated 4.0 Nm, peak in the model table)
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 238 rpm = 24.9 rad/s)
-    rt_max_torque_nm: 9.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_10 datasheet peak (10 Nm) since 2026-11-30 (0x6072 1442 per mille, see the banner); was 4.0. Restore after the test.
-    max_torque_permille: 1442  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 9.0 Nm, 90% of the x4_10 peak (10 Nm), so MIT sessions get the same cap as rt_max_torque_nm (3.0 Nm model default). Restore after the test.
+    rt_max_torque_nm: 9.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_10 datasheet peak (10 Nm) since 2026-11-30 (0x6072 1442 per mille, see the banner); was 4.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 1442  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 9.0 Nm, 90% of the x4_10 peak (10 Nm), so MIT sessions get the same cap as rt_max_torque_nm (3.0 Nm model default). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     use_peak_torque_limit: true  # 2026-11-28 load test: lets rt_max_torque_nm reach the peak
     rt_max_vel_rad_s: 24.9
-    csp_torque_margin_nm: 9.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 2.0. Restore after the test.
-    gains: {kp: 10.0, kd: 0.3}
+    csp_torque_margin_nm: 9.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 2.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 60.0, kd: 2.0}  # 2026-12-02: was {kp: 30.0, kd: 1.0} (since 12-01, was 10 / 0.3); full-ROM 5 lb joint-test: J7 lagged to a 2.5 deg trip at -67 deg needing 3.5 Nm moving vs ~1.5 held (load friction ~2x the model), error = unmodelled torque / kp
+    breakaway_nm: 0.15  # MIT: push over Coulomb while stuck behind a moving target (2026-12-01 no-load joint-tests: breakaway 0.52-0.58 Nm vs Coulomb ff 0.40)
     float_damping: 0.3   # float viscous damping, Nm s/rad (CST buzz; see forearm_yaw)
   - name: wrist_yaw           # J7, ROM -90..+90 deg
     float_friction_gain: 0.55
@@ -246,12 +252,13 @@ joints:
     rated_current_a: 7.8  # datasheet rms; 0x6075 holds the drive value (read over SDO)
     max_torque_nm: 2.5  # bring-up clamp (x4_10: datasheet rated 4.0 Nm, peak in the model table)
     max_vel_rad_s: 2.0  # bring-up clamp (datasheet rated 238 rpm = 24.9 rad/s)
-    rt_max_torque_nm: 9.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_10 datasheet peak (10 Nm) since 2026-11-30 (0x6072 1442 per mille, see the banner); was 4.0. Restore after the test.
-    max_torque_permille: 1442  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 9.0 Nm, 90% of the x4_10 peak (10 Nm), so MIT sessions get the same cap as rt_max_torque_nm (3.0 Nm model default). Restore after the test.
+    rt_max_torque_nm: 9.0  # UNCAPPED 2026-11-28 (5 lb load test), 90% of the x4_10 datasheet peak (10 Nm) since 2026-11-30 (0x6072 1442 per mille, see the banner); was 4.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    max_torque_permille: 1442  # LOAD TEST 2026-11-30: 0x6072 startup/MIT cap = 9.0 Nm, 90% of the x4_10 peak (10 Nm), so MIT sessions get the same cap as rt_max_torque_nm (3.0 Nm model default). Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
     use_peak_torque_limit: true  # 2026-11-28 load test: lets rt_max_torque_nm reach the peak
     rt_max_vel_rad_s: 24.9
-    csp_torque_margin_nm: 9.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 2.0. Restore after the test.
-    gains: {kp: 10.0, kd: 0.3}
+    csp_torque_margin_nm: 9.0  # UNCAPPED 2026-11-28 (load test): = rt_max_torque_nm, so the backstop cap is the RT clamp; was 2.0. Kept on purpose (2026-12-02): 90 % of peak is the operating cap.
+    gains: {kp: 60.0, kd: 2.0}  # 2026-12-02: was {kp: 30.0, kd: 1.0} (since 12-01, was 10 / 0.3); full-ROM 5 lb joint-test: J7 lagged to a 2.5 deg trip at -67 deg needing 3.5 Nm moving vs ~1.5 held (load friction ~2x the model), error = unmodelled torque / kp
+    breakaway_nm: 0.2  # MIT: push over Coulomb while stuck behind a moving target (2026-12-01 no-load joint-tests: breakaway 0.55-0.61 Nm vs Coulomb ff ~0.38)
     float_damping: 0.3   # float viscous damping, Nm s/rad (CST buzz; see forearm_yaw)
 
 # GRIPPER DRIVE REMOVED 2026-11-28: the temporary gripper and its X4-10 (bus position 7) are
