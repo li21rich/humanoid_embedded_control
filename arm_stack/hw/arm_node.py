@@ -369,7 +369,7 @@ class ArmNode:
             self.client.send(Command(mode='P', q=s.q.copy(), qd=np.zeros(self.n), gravity_ff=True,
                                      torque_clamp=clamp))
 
-    def rest(self, why, rt_clamp=False):
+    def rest(self, why, rt_clamp=True):   # RT clamps are the default (user, 2026-12-04)
         """The node's own rest move (startup, after a fault). Nobody holds the lease."""
         from ..cli import go_to_rest
         self.set_state('resting', why)
@@ -420,7 +420,11 @@ class ArmNode:
                 cmd = c[1]
                 kp = np.asarray(cmd.kp, float)
                 mask = np.isfinite(cmd.q) & (~np.isfinite(kp) | (kp >= TRIP_MIN_KP))
-                target, src = np.nan_to_num(cmd.q), 'stream'
+                # the controller's per-cycle reference, not the raw stream: it eases a new
+                # stream in from where the last one left off, so cmd.q can run several degrees
+                # ahead of what the drive is told (2026-12-04, arm payload with 10 lb: J3
+                # 6.1 deg behind cmd.q but 2.0 deg behind q_target, a false trip)
+                target, src = st['q_target'], 'stream'
         if target is not None:
             # a target past the soft limits is a deliberate push into a stop (`arm limits`'
             # contact search, or a rest that starts against one): not checked

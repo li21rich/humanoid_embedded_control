@@ -21,7 +21,7 @@
                 [--payload KG@x,y,z] [--duration S]
                                 joint impedance (RT Mode T spring-damper + gravity comp) about the
                                 current pose, or along a min-jerk path to the goal (control/impedance.py)
-  arm show [--waves N] [--swing-s S] [--show-scale F] [--payload KG@x,y,z] [--rt-clamp] | arm show --save-pose reach|wave | arm show --gripper-stops
+  arm show [--waves N] [--swing-s S] [--show-scale F] [--payload KG@x,y,z] [--procedure-clamp] | arm show --save-pose reach|wave | arm show --gripper-stops
                                 wishbone demo: rest + open, wave, reach out toward the audience,
                                 close on the wishbone, hold while it breaks, rest (control/show.py)
   arm joint-test [JOINTS] [--amp-deg A] [--speed V] [--yes]
@@ -149,9 +149,10 @@ def _make_client(args, arm, calibration):
 
 
 REST_SPEED = 0.25    # rad/s peak: the first move after a launch, from wherever the arm hangs
-# --rt-clamp (a heavy load): the rest move keeps the gravity feedforward (and the sticky
-# payload). Without it a lift with the load out at full reach would drop its whole
-# holding torque onto the drive loop in one cycle when the rest move starts.
+# RT clamps (the default on RT_CLAMP_STAGES since 2026-12-04; --procedure-clamp turns them off):
+# the rest move keeps the gravity feedforward (and the sticky payload). Without it a lift with
+# the load out at full reach would drop its whole holding torque onto the drive loop in one cycle
+# when the rest move starts.
 REST_GRAVITY_FF = False
 RT_CLAMP_STAGES = ('goto', 'goto-xyz', 'goto-pose', 'joint-test', 'rest', 'show')
 
@@ -604,9 +605,11 @@ def main(argv=None) -> int:
     p.add_argument('--no-accel-ff', action='store_true',
                    help='moves: leave out the path-acceleration feedforward M(q) qdd (control/motion.py)')
     p.add_argument('--rt-clamp', action='store_true',
-                   help='goto, goto-xyz, goto-pose, joint-test, rest, show: clamp to the RT limits (rt_max_torque_nm in the arm config) '
-                        'instead of the procedure limits, and keep the '
-                        'gravity feedforward on the rest move; for a heavy load out at reach')
+                   help='the default now (2026-12-04) on goto, goto-xyz, goto-pose, joint-test, rest, show; accepted so old '
+                        'command lines still run')
+    p.add_argument('--procedure-clamp', action='store_true',
+                   help='goto, goto-xyz, goto-pose, joint-test, rest, show: clamp to the low procedure limits (max_torque_nm) '
+                        'instead of the RT limits (rt_max_torque_nm, 90%% of drive peak, the default); bare arm only')
     p.add_argument('--payload', default=None, help='float, impedance, gravity-check, repeat, goto, joint-test, rest, show: '
                    'KG@x,y,z point mass in tool0 (m), '
                    'or NAME of a load measured by arm payload')
@@ -721,19 +724,23 @@ def main(argv=None) -> int:
         return cmd_export(args)
 
     arm = load_arm(args.arm, model=args.model, serial=args.serial)
-    if args.rt_clamp:
-        if args.stage not in RT_CLAMP_STAGES:
-            p.error('--rt-clamp applies to %s' % ', '.join(RT_CLAMP_STAGES))
+    for flag in ('rt_clamp', 'procedure_clamp'):
+        if getattr(args, flag) and args.stage not in RT_CLAMP_STAGES:
+            p.error('--%s applies to %s' % (flag.replace('_', '-'), ', '.join(RT_CLAMP_STAGES)))
+    if args.rt_clamp and args.procedure_clamp:
+        p.error('--rt-clamp and --procedure-clamp: pick one')
+    # RT clamps (90 % of drive peak) are the default on the motion stages (user, 2026-12-04)
+    if args.stage in RT_CLAMP_STAGES and not args.procedure_clamp:
         global REST_GRAVITY_FF
         REST_GRAVITY_FF = True
         for j in arm.joints:    # what with_procedure_clamp sends on every command
             j.max_torque_nm = j.rt_max_torque_nm
-        print('--rt-clamp: torque clamps %s Nm; rest keeps gravity feedforward' % (
+        print('RT torque clamps %s Nm (90%% of drive peak); rest keeps gravity feedforward' % (
             [round(j.max_torque_nm, 1) for j in arm.joints]))
-    if args.stage == 'joint-test' and args.payload is not None and not args.rt_clamp:
+    if args.stage == 'joint-test' and args.payload is not None and args.procedure_clamp:
         # the procedure clamps (J1/J2 12 Nm) cannot stop a jogged load: 2026-12-01, 5 lb,
         # J1 overran its 61 deg jog end to 40 deg and hit a laptop
-        p.error('joint-test --payload needs --rt-clamp: the procedure torque clamps (max_torque_nm) '
+        p.error('joint-test --payload cannot use --procedure-clamp: the procedure torque clamps (max_torque_nm) '
                 'are too low to stop a loaded arm')
     if args.rom_frac is not None and (args.stage != 'joint-test' or not 0 < args.rom_frac <= 1):
         p.error('--rom-frac applies to joint-test, 0 < F <= 1')

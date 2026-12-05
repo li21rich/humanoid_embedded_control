@@ -89,4 +89,7 @@ def tick():
 
 node.create_timer(DT, tick)
 print('fake arm_controller up (calibration %s)' % calib, flush=True)
-rclpy.spin(node)
+try:
+    rclpy.spin(node)
+except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+    pass   # the acceptance run stops it with SIGINT

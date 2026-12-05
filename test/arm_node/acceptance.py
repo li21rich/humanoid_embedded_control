@@ -5,7 +5,8 @@ What a PASS proves: the node's logic and wiring (lease, refusals, trips, holds, 
 recovery, session log) against a stand-in. Nothing about the real drives or arm: the fake's
 joints follow their reference with a ~20 ms lag and fake drive status words.
 
-Run with the launch STOPPED (it would fight the fake), from a sourced workspace:
+Run with the launch STOPPED, from a sourced workspace. It refuses while a real controller or
+arm node runs, and talks only on a private localhost ROS domain, so it can't reach the arm:
     python3 test/arm_node/acceptance.py
 Takes ~4 min. Logs: ~/arm_logs/fake_controller_tests/ (not arm data); the node's and the
 commands' output: /tmp/arm_node_acceptance/.
@@ -24,6 +25,20 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Empty, Float64MultiArray, String
+
+# Never reach a real arm (2026-12-04: run with the launch up, the test's `arm` commands were
+# granted by the REAL node and the real arm ran joint-test, show, goto and rest). Two locks:
+# refuse while a real controller or node runs, and put everything this test starts (fake,
+# node, `arm` commands, our own rclpy) on a private, localhost-only ROS domain.
+_live = subprocess.run(['pgrep', '-af', r'ros2_control_node|wisco_ethercat_ros2_hw/arm node'],
+                       capture_output=True, text=True).stdout.strip()
+if _live:
+    sys.exit('refusing: a real controller or arm node is running; stop the launch first (Ctrl-C in its '
+             'terminal) and wait until `pgrep -af ros2_control_node` prints nothing:\n' + _live)
+_domain = os.environ.get('ROS_DOMAIN_ID', '0')
+os.environ['ROS_DOMAIN_ID'] = '87' if _domain != '87' else '86'
+os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+print('private ROS domain %s, localhost only' % os.environ['ROS_DOMAIN_ID'], flush=True)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(os.path.dirname(HERE))

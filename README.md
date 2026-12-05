@@ -285,7 +285,7 @@ goto. A joint more than 5° short exits 1, so a `&&` chain stops.
 
 **Shared options** on goto, goto-xyz, goto-pose, rest, joint-test and show:
 - `--payload KG@x,y,z` (a point mass in the tool0 frame, sticky; `0` clears) or `--payload NAME` (a load from `arm payload`). The 5 lb on the rod: `--payload 5lb` (measured 2026-12-01: 2.27 kg, COM 10 cm back from tool0); older runs used the estimate `2.27@0,0,-0.048`.
-- `--rt-clamp`: torque clamps at the RT limits (`rt_max_torque_nm`, 90 % of peak since 2026-11-28: J1/J2 54, J3–J5 30.6, J6/J7 9 Nm) instead of the procedure limits. Needed for heavy loads. 90 % of peak is not a continuous rating: the motors heat.
+- Torque clamps: the RT limits (`rt_max_torque_nm`, 90 % of drive peak: J1/J2 54, J3–J5 30.6, J6/J7 9 Nm) by default since 2026-12-04, and the rest move keeps gravity feedforward. `--procedure-clamp` uses the low procedure limits (`max_torque_nm`) instead, for a bare arm only. `--rt-clamp` is still accepted and changes nothing. 90 % of peak is not a continuous rating: the motors heat on a long hold.
 
 ### Joint test and heavy-load runs
 
@@ -310,13 +310,13 @@ position over 30 ms; the drive's speed reading spikes during gearbox stick-slip)
 5 lb load test from a level lateral raise (older notes used J2 95 to make up for the J2 zero error that v26 fixed):
 
 ```bash
-A="--rt-clamp --payload 5lb"
+A="--payload 5lb"
 arm goto 90 90 0 0 0 0 0 $A --speed 0.3 && sleep 3 && \
   arm joint-test J1 J2 J3 J4 J5 J6 J7 $A --rom-frac 0.5 --speed 1.0 --keep-going --yes
 arm rest $A
 ```
 
-Without `--rt-clamp` the procedure limits (J2 12 Nm, J6 2.5 Nm) are below what 5 lb needs at full reach
+With `--procedure-clamp` the procedure limits (J2 12 Nm, J6 2.5 Nm) are below what 5 lb needs at full reach
 (J2 ~16, J6 ~3.1 Nm). Results so far (2026-11-28 to 12-02): J6 needs more than 4 Nm to move the load; J7 gave
 1–9° when other joints changed its load and stopped delivering more than ~2 Nm after long runs (cause unknown,
 possibly thermal derating); J5 sticks ~100 ms (≤ 0.6°) at each stroke start (static 1.3–1.7 Nm vs 0.3–0.6 moving).
@@ -557,7 +557,7 @@ non-RT kernel; the Rockchip should run 1 kHz with p99 wake-up well under 1 ms an
 
 **Limits.** Two sets per joint in `arm01.yaml`: the RT clamps (`rt_max_torque_nm`, `rt_max_vel_rad_s`; torque at
 90 % of peak since the 2026-11-28 load test via `use_peak_torque_limit`) and the procedure limits (`max_torque_nm`,
-`max_vel_rad_s`), which every stage and operator mode scales from. Loading refuses values above the datasheet.
+`max_vel_rad_s`), which every stage and operator mode scales from. Since 2026-12-04 the motion commands (goto, goto-xyz, goto-pose, joint-test, rest, show) clamp torque at the RT limits by default (`--procedure-clamp` for the low ones); the calibration and operator stages still use the procedure limits. Loading refuses values above the datasheet.
 The `csp_torque_margin_nm` backstop is set equal to the RT clamp on purpose.
 
 **Model and coordinates.** Zeros, signs and ranges are the CAD export's operating coordinates, corrected by
