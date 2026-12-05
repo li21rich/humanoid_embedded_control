@@ -44,7 +44,7 @@ Needs ROS 2 Jazzy, the IgH EtherCAT master, and our fork of `ethercat_driver_ros
 workspace (it passes the target position through in mode 5; upstream does not, and MIT then does nothing).
 
 ```bash
-cd ~/Code/wisco_ws && source /opt/ros/jazzy/setup.bash
+cd ~/Code/humanoid_embedded_control && source /opt/ros/jazzy/setup.bash
 colcon build --symlink-install && source install/setup.bash     # rebuild after C++ changes
 
 ros2 launch wisco_ethercat_ros2_hw arm01.launch.py use_mock_hardware:=true   # no drives
