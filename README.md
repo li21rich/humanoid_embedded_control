@@ -35,10 +35,19 @@ The IgH EtherCAT master must be installed on the machine that talks to the drive
 
 ### ethercat_driver_ros2 vendored driver
 
-`src/ethercat_driver_ros2` keeps its full history (imported with `git subtree` from the `li21rich/ethercat_driver_ros2`
+src/ethercat_driver_ros2` keeps its full history (imported with `git subtree` from the `li21rich/ethercat_driver_ros2`
 fork at `610ed49`, which is now archived). Our changes on top of upstream v2.0.0 can always be listed with
-`git log 8900c04..610ed49` (two commits). To pull a newer upstream release later:
+`git log 8900c04..610ed49` (two commits).
+
+**Fail-on-bus-loss changes behavior.** Upstream keeps returning OK from `read()` when slaves go offline. Ours returns an
+error after 20 consecutive incomplete-working-counter cycles (`kMaxIncompleteCycles` in `ethercat_bus_manager.hpp`),
+counted only once the domain has been complete. ros2_control then stops the hardware and the drives disable, so the arm
+drops if it isn't at rest. Not yet tested on hardware. Upstream main only reports the working counter as a diagnostic
+WARN, and its master refactor moved this code, so pulling main will conflict here and the check has to be redone.
+
+To pull a newer upstream release later:
 
 ```bash
 git subtree pull --prefix=src/ethercat_driver_ros2 https://github.com/ICube-Robotics/ethercat_driver_ros2.git <tag-or-branch>
 ```
+
