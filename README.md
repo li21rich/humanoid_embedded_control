@@ -33,7 +33,7 @@ colcon build --symlink-install --packages-up-to wisco_ethercat_ros2_hw
 The IgH EtherCAT master must be installed on the machine that talks to the drives; see
 `src/wisco_ethercat_ros2_hw/README.md`.
 
-## The vendored driver
+### ethercat_driver_ros2 vendored driver
 
 `src/ethercat_driver_ros2` keeps its full history (imported with `git subtree` from the `li21rich/ethercat_driver_ros2`
 fork at `610ed49`, which is now archived). Our changes on top of upstream v2.0.0 can always be listed with
