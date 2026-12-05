@@ -59,6 +59,21 @@ ethercat slaves
 
 If `Slaves` is less than 7, look for a loose cable or an unpowered drive at the first missing position.
 
+### Optional: work on the board from Claude
+
+The Claude desktop app's Code tab can run sessions on the board over SSH, the way this guide was written. Claude then edits files, runs `ethercat` and `colcon`, and launches the arm on the Pi itself.
+
+1. Make sure plain `ssh wiscohumanoids@192.168.50.2` works from the laptop first. Key-based login is best, so no password prompt is needed:
+
+   ```bash
+   ssh-copy-id wiscohumanoids@192.168.50.2
+   ```
+
+2. In the Claude desktop app, open the Code tab and add an SSH connection. Use host `192.168.50.2`, user `wiscohumanoids` and port `22`.
+3. Start a session on that connection with `/home/wiscohumanoids/humanoid_embedded_control` as the working folder.
+
+Claude runs commands as `wiscohumanoids` on the Pi. Approve anything that would enable motion (`enable_motion:=true`) only when the arm is clear and the e-stop is in reach.
+
 ## 3. Launch the arm (1 kHz, pinned to cores 4–7)
 
 In terminal 1, start by pulling the latest code:
