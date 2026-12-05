@@ -1,8 +1,7 @@
 # humanoid_embedded_control
 
 The on-robot, real-time control workspace for WBC of the WiscoHumanoids humanoid: EtherCAT drives, ros2_control and the
-controllers, the `arm` tools, and the MuJoCo mirror. For now it runs Arm V1 (the 7-DOF test arm) from the laptop, and
-targets the Orange Pi 5 Plus (RK3588, PREEMPT_RT, Ubuntu Noble, ROS 2 Jazzy) as the real-time computer next.
+controllers, the `arm` tools, and the MuJoCo mirror. It runs Arm V1 (the 7-DOF test arm) from the Orange Pi 5 Plus (RK3588, PREEMPT_RT, Ubuntu Noble, ROS 2 Jazzy) as the real-time computer / EtherCAT Master.
 Formerly `wisco_ethercat_ros2_hw` (that repo's history is kept under `src/wisco_ethercat_ros2_hw`). The wider robot
 software (autonomy, training, simulation) lives in `wiscohumanoids/robot`.
 
