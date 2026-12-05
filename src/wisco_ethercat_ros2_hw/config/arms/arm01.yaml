@@ -73,7 +73,7 @@
 
 arm: arm01
 urdf: urdf/arm01/arm01.urdf
-bus: {iface: enp3s0, cycle_us: 1000, dc_sync: true}
+bus: {iface: enP4p65s0, cycle_us: 1000, dc_sync: true}
 
 # Resting pose every stage starts from and returns to (rad, 3 deg inside the limits
 # when used): the arm hanging straight down from its stand (J1 +90 deg, everything

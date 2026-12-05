@@ -1,0 +1,139 @@
+# Orange Pi 5 Plus bring-up guide (arm01)
+
+How to cable, power, launch and update the 7-DOF arm on the Orange Pi 5 Plus (RK3588).
+The control loop runs at 1 kHz from the first launch. You don't need to ramp up from 250 or 500 Hz.
+
+- **Board:** Orange Pi 5 Plus, hostname `orangepi5-plus`, user `wiscohumanoids`.
+- **Host / SSH link:** `enP3p49s0`. The board is `192.168.50.2/24` and the host is `192.168.50.1/24` (later the Orin DDS link).
+- **EtherCAT link:** `enP4p65s0`, MAC `c0:74:2b:f2:73:4a`, set as `MASTER0_DEVICE` in `/etc/ethercat.conf`.
+- **Arm:** 7 × MyActuator RMD-X, daisy-chained, slaves `0:0`–`0:6`.
+- **RT cores:** 4–7, the Cortex-A76 cores (`isolcpus=4-7 nohz_full=4-7 rcu_nocbs=4-7`).
+- **Rate:** 1 kHz (`update_rate:=1000`, `bus.cycle_us: 1000`).
+- **Repo:** `~/humanoid_embedded_control`, `git@github.com:li21rich/humanoid_embedded_control.git`, branch `main`.
+
+---
+
+## 1. Cable and power
+
+Start at the vertical USB-C port on the rear I/O edge, next to the two Ethernet jacks.
+
+1. **Cooling.** Check that the heatsink and fan are mounted.
+2. **Host Ethernet → `enP3p49s0`.** This is the jack **right next to** the USB-C power port. Connect it to the laptop or host.
+3. **EtherCAT Ethernet → `enP4p65s0`.** This is the jack **farther** from the power port. Connect it to the IN port of the first drive (`0:0`).
+4. **Actuator bus power.** Power the drives' supply. For bench tests, stay within safe voltage limits before you run any dynamic motion.
+5. **Board power.** Plug the 5 V / 4 A USB-C supply into the vertical USB-C port last, and wait about 20 s for it to boot.
+
+> If you swap the two Ethernet cables, SSH won't come up and the EtherCAT master will see no slaves.
+> The master is bound to the MAC address, not the port, so the cable must go in the jack whose MAC is `c0:74:2b:f2:73:4a`.
+
+## 2. SSH in and check the bus
+
+```bash
+ssh wiscohumanoids@192.168.50.2
+```
+
+The prompt should show `wiscohumanoids@orangepi5-plus`. For a GUI SSH client, use host `192.168.50.2`, port `22`, user `wiscohumanoids`, path `/home/wiscohumanoids/humanoid_embedded_control`.
+
+```bash
+ulimit -r -l
+```
+
+```bash
+ip -br addr show enP3p49s0 enP4p65s0
+```
+
+```bash
+ethercat master | grep -E "Link:|Slaves:"
+```
+
+```bash
+ethercat slaves
+```
+
+**Expected:**
+- `real-time priority` shows `99` and `max locked memory` shows `unlimited`.
+- `enP3p49s0` has `192.168.50.2/24`.
+- `enP4p65s0` has no IP address. This is normal because EtherCAT doesn't use IP.
+- The master shows `Link: UP` and `Slaves: 7`.
+- Slaves `0:0`–`0:6` are all in `PREOP`.
+
+If `Slaves` is less than 7, look for a loose cable or an unpowered drive at the first missing position.
+
+## 3. Launch the arm (1 kHz, pinned to cores 4–7)
+
+In terminal 1, start by pulling the latest code:
+
+```bash
+cd ~/humanoid_embedded_control && git pull --rebase origin main
+```
+
+If the pull brought in any changes, rebuild before you launch. The build command is in step 4.
+
+```bash
+source /opt/ros/jazzy/setup.bash && source install/setup.bash
+```
+
+```bash
+taskset -c 4-7 ros2 launch wisco_ethercat_ros2_hw arm01.launch.py
+```
+
+The launch defaults to `update_rate:=1000`. To bring up new hardware with the drives disabled (feedback only), add `enable_motion:=false`.
+
+In terminal 2, open a second SSH session and check the bus and thread placement:
+
+```bash
+ethercat master | grep -E "Phase:|Active:|Tx frame rate|Loss"
+```
+
+```bash
+ethercat slaves
+```
+
+```bash
+ps -eLo pid,tid,psr,cls,rtprio,comm | grep -E "PID|ros2_control"
+```
+
+**Expected:**
+- The master shows `Phase: Operation` and `Active: yes`.
+- `Tx frame rate` is about 1000/s.
+- The `Loss` counters stay at 0.
+- All 7 slaves are in `OP`.
+- The `ros2_control` RT thread is on `PSR` 4–7 with `CLS` `FF` (SCHED_FIFO).
+
+Before you trust a new hardware setup, run a 30-minute soak at 1 kHz with no lost frames.
+
+## 4. Edit, rebuild, push
+
+```bash
+cd ~/humanoid_embedded_control && git pull --rebase origin main
+```
+
+If you have uncommitted changes, commit them or run `git stash` first.
+
+Edit under `src/`, then rebuild in Release mode:
+
+```bash
+colcon build --symlink-install --packages-up-to wisco_ethercat_ros2_hw --cmake-args -DCMAKE_BUILD_TYPE=Release
+```
+
+```bash
+source install/setup.bash
+```
+
+The build should finish with 0 failed packages. Restart the launch so it picks up the C++ changes. With `--symlink-install`, Python changes apply on the next run.
+
+Commit and push:
+
+```bash
+git status
+```
+
+```bash
+git add -A && git commit -m "Describe your change"
+```
+
+```bash
+git push origin main
+```
+
+Check what `git add -A` stages before you commit. `build/`, `install/` and `log/` are in `.gitignore` already, but large raw logs and other stray files can still slip in.
