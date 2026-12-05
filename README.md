@@ -3,7 +3,7 @@
 The on-robot, real-time control workspace for WBC of the WiscoHumanoids humanoid: EtherCAT drives, ros2_control and the
 controllers, the `arm` tools, and the MuJoCo mirror. It runs Arm V1 (the 7-DOF test arm) from the Orange Pi 5 Plus (RK3588, PREEMPT_RT, Ubuntu Noble, ROS 2 Jazzy) as the real-time computer / EtherCAT Master.
 Formerly `wisco_ethercat_ros2_hw` (that repo's history is kept under `src/wisco_ethercat_ros2_hw`). The wider robot
-software (autonomy, training, simulation) lives in `wiscohumanoids/robot`.
+software (autonomy, training, simulation) belongs in `wiscohumanoids/robot`.
 
 | Path | What it is | Where it runs |
 |---|---|---|
@@ -42,8 +42,3 @@ fork at `610ed49`, which is now archived). Our changes on top of upstream v2.0.0
 ```bash
 git subtree pull --prefix=src/ethercat_driver_ros2 https://github.com/ICube-Robotics/ethercat_driver_ros2.git <tag-or-branch>
 ```
-
-## Not in git
-
-`build/`, `install/`, `log/` (colcon output), `backups/`, and large raw logs (the 9 MB sweep CSV; arm logs live in
-`~/arm_logs`). See `.gitignore`.
