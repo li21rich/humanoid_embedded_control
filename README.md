@@ -35,7 +35,7 @@ The IgH EtherCAT master must be installed on the machine that talks to the drive
 
 ### ethercat_driver_ros2 vendored driver
 
-src/ethercat_driver_ros2` keeps its full history (imported with `git subtree` from the `li21rich/ethercat_driver_ros2`
+`src/ethercat_driver_ros2` keeps its full history (imported with `git subtree` from the `li21rich/ethercat_driver_ros2`
 fork at `610ed49`, which is now archived). Our changes on top of upstream v2.0.0 can always be listed with
 `git log 8900c04..610ed49` (two commits).
 
