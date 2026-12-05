@@ -23,6 +23,8 @@ Start at the vertical USB-C port on the rear I/O edge, next to the two Ethernet 
 4. **Actuator bus power.** Power the drives' supply. For bench tests, stay within safe voltage limits before you run any dynamic motion.
 5. **Board power.** Plug the 5 V / 4 A USB-C supply into the vertical USB-C port last, and wait about 20 s for it to boot.
 
+> Plug the 5 V supply into a wall outlet, such as the hanging wall outlet, not the power strip. The board doesn't power up properly from the power strip.
+
 > If you swap the two Ethernet cables, SSH won't come up and the EtherCAT master will see no slaves.
 > The master is bound to the MAC address, not the port, so the cable must go in the jack whose MAC is `c0:74:2b:f2:73:4a`.
 
@@ -116,6 +118,26 @@ ps -eLo pid,tid,psr,cls,rtprio,comm | grep -E "PID|ros2_control"
 - The `ros2_control` RT thread is on `PSR` 4–7 with `CLS` `FF` (SCHED_FIFO).
 
 Before you trust a new hardware setup, run a 30-minute soak at 1 kHz with no lost frames.
+
+### Stopping the launch and powering off
+
+Keep the two terminals separate: terminal 1 runs only the launch, and terminal 2 is for every other command.
+
+- **Never press Ctrl+C in terminal 1 unless the arm is at rest.** Stopping the launch drops the drives, so an arm held in any other pose falls. First park it from terminal 2:
+
+  ```bash
+  arm rest
+  ```
+
+  Wait for it to reach the hanging rest pose, then press Ctrl+C in terminal 1.
+- **Ctrl+C in terminal 2 is fine at any time.** It stops only the command running there, not the launch.
+- **Shut the board down before you unplug its power:**
+
+  ```bash
+  sudo poweroff
+  ```
+
+  Wait for the board to finish shutting down, then unplug the USB-C supply.
 
 ## 4. Edit, rebuild, push
 
