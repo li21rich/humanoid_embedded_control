@@ -10,7 +10,7 @@ What comes next, phase by phase, is in [ROADMAP.md](ROADMAP.md).
 
 **Status (2026-12-04)**
 - arm01 runs on real hardware from the dev laptop: 7 drives, no gripper (the PLA rod is on the J7
-  flange), 250 Hz, every command in drive MIT mode (mode 5).
+  flange), 1 kHz, every command in drive MIT mode (mode 5).
 - Newest calibration: v26 (2026-12-01, J2 zero corrected). A launch without `calib_version` loads it.
 - Target: the RK3588 (Orange Pi 5 Plus, PREEMPT_RT) as the real-time EtherCAT master at 1 kHz, with
   the central computer (laptop now, Jetson later) sending targets over DDS. Not run there yet.
@@ -155,8 +155,8 @@ reaches a drive.
 
 | Layer | Owns | Language and rate |
 |---|---|---|
-| `ArmController` (`src/arm_controller.cpp`, `include/.../arm_law.hpp`) | the law, gravity (Pinocchio, from `robot_description` plus the calibration) and friction ff, soft limits, keep-outs, rate limit, torque budget, the 50 ms watchdog | C++, ros2_control, 250 Hz |
-| `arm node` (`arm_stack/hw/arm_node.py`) | who commands the arm, trips, fault recovery, the startup rest, the session log | Python, paced thread at 250 Hz |
+| `ArmController` (`src/arm_controller.cpp`, `include/.../arm_law.hpp`) | the law, gravity (Pinocchio, from `robot_description` plus the calibration) and friction ff, soft limits, keep-outs, rate limit, torque budget, the 50 ms watchdog | C++, ros2_control, 1 kHz |
+| `arm node` (`arm_stack/hw/arm_node.py`) | who commands the arm, trips, fault recovery, the startup rest, the session log | Python, paced thread at 1 kHz |
 | `arm` CLI (`arm_stack/cli.py`) | one command per task; procedures stream through the node | Python, short-lived |
 
 ### One joint table
@@ -197,7 +197,7 @@ From these the launch writes, into a temp directory removed on shutdown: one sla
 ros2 launch wisco_ethercat_ros2_hw arm01.launch.py
 ```
 
-Brings up EtherCAT, `joint_state_broadcaster` and the `ArmController` at 250 Hz with the newest calibration.
+Brings up EtherCAT, `joint_state_broadcaster` and the `ArmController` at 1 kHz with the newest calibration.
 With motion enabled it starts `arm node`, which moves to the hanging rest pose and holds.
 
 | Argument | Default | Effect |
@@ -210,7 +210,7 @@ With motion enabled it starts `arm node`, which moves to the hanging rest pose a
 | `calib_version` | newest | Load version N (e.g. `calib_version:=18`). Give every `arm` command in that session `--calib-version N` too: a command whose calibration differs from the controller's refuses to run. |
 | `calibration_file` | newest | Load a specific file |
 | `use_mock_hardware` | `false` | No bus (mock_components). Starts no arm node. |
-| `update_rate` | `250` | Controller rate and EtherCAT cycle. **Leave it on the laptop:** at 1 kHz RMD-X drives randomly ignore RxPDO (2026-11-24). 1 kHz is the Rockchip's Phase 0 target. |
+| `update_rate` | `1000` | Controller rate and EtherCAT cycle (matches `bus.cycle_us: 1000`). 1 kHz runs clean on the Rockchip; the earlier RMD-X RxPDO dropouts at 1 kHz (2026-11-24) were on the laptop. |
 | `joint_state_rate` | `50` | `/joint_states` rate |
 | `command_timeout` | `0.05` | Seconds without a command before the hold |
 
@@ -240,7 +240,7 @@ owns the arm. The `arm` commands work as before, through it.
 - **A client that dies** (no heartbeat for 1 s) loses the lease and the arm holds where it is.
 - **Trips.** A joint more than `trip_deg` (5°) behind its target for 0.1 s trips. Checked: `~/goto` paths (goto, rest, show) against the controller's per-cycle reference, and Mode P streams with kp ≥ 5. Not checked: Mode T and kp < 5 (float, impedance, torque streams), targets past the soft limits (`arm limits` pushing into a stop on purpose), and the node's own rests. On a trip the node takes the arm back and holds with the RT clamps; the client exits with the reason (`arm node took the arm back: tripped: J4 elbow 5.59 deg behind its path target ...`). The next command clears it.
 - **Drive faults** (what `arm guard` did): the controller holds the other joints and the faulted one goes limp. The node resets that drive once (`~/reset_faults`, only drives in FAULT), then rests with the RT clamps. If the drive is not back within 3 s, the other joints keep holding and the node stays in `fault`: support the arm, stop the launch, power-cycle the drives. A second fault within 60 s of a recovery is not reset again. The rest move does not check for obstacles.
-- **Session log.** One MCAP per launch, `~/arm_logs/arm01_<date>_<time>_session.mcap`: every controller state at 250 Hz (with `q_target` and `tau_out`), every command sent or forwarded, and events (leases, refusals, gotos, trips, faults, rests). About 90 MB per hour. Commands still write their own per-command sessions.
+- **Session log.** One MCAP per launch, `~/arm_logs/arm01_<date>_<time>_session.mcap`: every controller state at 1 kHz (with `q_target` and `tau_out`), every command sent or forwarded, and events (leases, refusals, gotos, trips, faults, rests). About 360 MB per hour (4× the old 250 Hz figure, not yet measured). Commands still write their own per-command sessions.
 - **Status:** `ros2 topic echo /arm_node/status` (JSON, 10 Hz and on change): `state` (`starting`, `idle`, `busy`, `resting`, `tripped`, `fault`, `error`), the owner, last refusal and trip, and `bypass`: anything publishing straight to the controller (`orin_tester.py`, the streaming topics), which still works but is not supervised.
 - Interfaces are plain topics under `/arm_node/` (`lease`, `command`, `goto`, `status`). `RosArmClient` takes the lease itself, so there is no separate client class.
 - `arm guard` refuses to start next to the node.

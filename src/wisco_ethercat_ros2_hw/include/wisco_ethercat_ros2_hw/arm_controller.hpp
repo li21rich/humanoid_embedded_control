@@ -60,7 +60,7 @@
 //   ~/joint_position (in)  CSP. position [rad] for every joint, required.
 //                    velocity [rad/s] optional: velocity feedforward, and the
 //                    target is extrapolated along it between messages (up to
-//                    watchdog_s), so a 100 Hz stream is smooth at 250 Hz.
+//                    watchdog_s), so a 100 Hz stream is smooth at 1 kHz.
 //                    effort [Nm] optional: extra torque feedforward. Gravity
 //                    and friction feedforward are always added by this side.
 //   ~/joint_torque (in)    CST. effort [Nm] for every joint, required: the torque

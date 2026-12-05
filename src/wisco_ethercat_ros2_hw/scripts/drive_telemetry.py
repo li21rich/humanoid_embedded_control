@@ -18,7 +18,7 @@ peak figures (x6_60 9.5 A rated, x4_36 6.1 A, x4_10 7.8 A), and the "% rated"
 column compares against those. Voltage and temperatures come from TxPDO 0x1A02.
 
 The values come from /dynamic_joint_states, so they arrive at the
-joint_state_broadcaster rate (joint_state_rate, 50-100 Hz), not the 250 Hz bus
+joint_state_broadcaster rate (joint_state_rate, 50-100 Hz), not the 1 kHz bus
 rate: a spike shorter than one broadcast can fall between samples.
 
 Units are the drive's raw numbers: the ESI (MT-Device_260424.xml) gives none.

@@ -204,7 +204,7 @@ def generate_launch_description():
                               description='control_mode arm only: run Mode T in the drive MIT '
                                           'mode (5, PD in the drive) instead of CST. Uses RxPDO '
                                           '0x1601, so 0x6072 is a fixed cap for the session'),
-        DeclareLaunchArgument('update_rate', default_value='100',
+        DeclareLaunchArgument('update_rate', default_value='1000',
                               description='Controller manager and EtherCAT cycle rate, Hz'),
         DeclareLaunchArgument('joint_state_rate', default_value='100',
                               description='joint_states publish rate, Hz (capped at update_rate)'),

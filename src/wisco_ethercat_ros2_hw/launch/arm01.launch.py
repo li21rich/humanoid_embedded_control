@@ -65,7 +65,7 @@ def generate_launch_description():
         'calibration_file': latest_calibration(share),
         'control_mode': '',
         'mit': 'true',           # true (default): MIT session, every command and hold in mode 5; false: CSP session (stop searches, bring-up). See README §2
-        'update_rate': '250',    # 1 kHz made RMD-X drives randomly stop taking RxPDO data (target ignored while enabled), 2026-11-24
+        'update_rate': '1000',   # 1 kHz bus/controller; matches bus.cycle_us: 1000 in config/arms/arm01.yaml
         'joint_state_rate': '50',
         'command_timeout': '0.05',
         'use_mock_hardware': 'false',

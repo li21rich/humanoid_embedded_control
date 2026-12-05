@@ -126,7 +126,7 @@ class RosArmClient(ArmClient):
         self.n = arm.n
         self.dt = arm.dt
         self.realtime = True    # motion.stream paces streamed samples by the wall clock
-        self.cmd_dt = max(arm.dt, 0.002)      # Python streams at up to 500 Hz; the RT loop interpolates nothing
+        self.cmd_dt = arm.dt                  # Python streams at the bus rate (1 kHz); the RT loop interpolates nothing
         self.units = Units(arm, calibration)
         self._msg_type = Float64MultiArray
         if not rclpy.ok():
