@@ -1,9 +1,8 @@
 # humanoid_embedded_control
 
-The on-robot, real-time control workspace for WBC of the WiscoHumanoids humanoid: EtherCAT drives, ros2_control and the
-controllers, the `arm` tools, and the MuJoCo mirror. It runs Arm V1 (the 7-DOF test arm) from the Orange Pi 5 Plus (RK3588, PREEMPT_RT, Ubuntu Noble, ROS 2 Jazzy) as the real-time computer / EtherCAT Master.
-Formerly `wisco_ethercat_ros2_hw` (that repo's history is kept under `src/wisco_ethercat_ros2_hw`). The wider robot
-software (autonomy, training, simulation) belongs in `wiscohumanoids/robot`.
+The on-robot, real-time control workspace for WBC of the WiscoHumanoids humanoid. EtherCAT drives, ros2_control and the
+controllers, the `arm` tools, and the MuJoCo mirror. It runs Arm V1 (the 7-DOF test arm) from the Orange Pi 5 Plus (RK3588, PREEMPT_RT, Linux Armbian from Ubuntu 24.04 Noble, ROS 2 Jazzy) as the real-time computer / EtherCAT Master.
+Formerly `wisco_ethercat_ros2_hw` (that repo's history is kept under `src/wisco_ethercat_ros2_hw`). Wider robot software (autonomy, training, simulation) belongs in `wiscohumanoids/robot`.
 
 | Path | What it is | Where it runs |
 |---|---|---|
@@ -12,7 +11,6 @@ software (autonomy, training, simulation) belongs in `wiscohumanoids/robot`.
 | `src/wisco_mujoco/` | MuJoCo mirror of arm01 and the Quest teleop scaffold | laptop only |
 | `records/drives/` | MyActuator ESI (`MT-Device_260424.xml`) and drive EEPROM dumps (`sii_*.bin`, read 2026-11-16) | reference |
 | `records/arm01/` | calibration angles and torque test results | reference |
-| `notes/` | handoff notes from earlier working sessions | reference |
 
 ## Clone and build
 
