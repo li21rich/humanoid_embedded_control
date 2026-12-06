@@ -34,6 +34,14 @@ Start at the vertical USB-C port on the rear I/O edge, next to the two Ethernet 
 ssh wiscohumanoids@192.168.50.2
 ```
 
+If you connected over USB instead of the Ethernet link, the board has a different address, `192.168.77.2`:
+
+```bash
+ssh wiscohumanoids@192.168.77.2
+```
+
+If neither address answers, check which interfaces and addresses the board has (`ip -br addr` on the board, or your laptop's network settings for the new USB or Ethernet adapter).
+
 The prompt should show `wiscohumanoids@orangepi5-plus`. For a GUI SSH client, use host `192.168.50.2`, port `22`, user `wiscohumanoids`, path `/home/wiscohumanoids/humanoid_embedded_control`.
 
 ```bash
